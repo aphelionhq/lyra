@@ -24,7 +24,7 @@
   const primary = item => item?.playlistPanelVideoRenderer ??
     item?.playlistPanelVideoWrapperRenderer?.primaryRenderer?.playlistPanelVideoRenderer;
   const runs = value => (value?.runs ?? []).map(run => run.text ?? "").join("");
-  const details = () => api()?.getPlayerResponse()?.videoDetails;
+  const details = () => api()?.getPlayerResponse?.()?.videoDetails; // the method is missing until the player is ready
   const overlay = snapshot => snapshot?.playerPage?.playerOverlay?.playerOverlayRenderer;
   const segmented = view => view?.videoActionBar?.videoActionBarViewModel?.buttons?.[0]
     ?.buttonViewModel?.segmentedLikeDislikeButtonViewModel;
