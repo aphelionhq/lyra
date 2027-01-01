@@ -15,7 +15,7 @@
     "targets": "all",
     "category": "Music",
     "publisher": "Aphelion HQ",
-    "homepage": "https://github.com/aphelionhq/ytm-desktop",
+    "homepage": "https://github.com/aphelionhq/lyra",
     "license": "GPL-3.0-only",
     "licenseFile": "LICENSE",
     "shortDescription": "YouTube Music desktop player",

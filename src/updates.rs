@@ -7,8 +7,8 @@ use serde_json::{Value, json};
 use tauri::AppHandle;
 use tauri_plugin_opener::OpenerExt;
 
-const ENDPOINT: &str = "https://api.github.com/repos/aphelionhq/ytm-desktop/releases/latest";
-const REPOSITORY: &str = "https://github.com/aphelionhq/ytm-desktop/";
+const ENDPOINT: &str = "https://api.github.com/repos/aphelionhq/lyra/releases/latest";
+const REPOSITORY: &str = "https://github.com/aphelionhq/lyra/";
 
 #[derive(Deserialize)]
 struct Release {
@@ -81,8 +81,8 @@ mod tests {
     fn rejects_other_repositories_and_normalized_path_escape() {
         for url in [
             "https://evil.example/releases/tag/v2",
-            "https://github.com/aphelionhq/ytm-desktop-fork/releases/",
-            "https://github.com/aphelionhq/ytm-desktop/../../other/project/",
+            "https://github.com/aphelionhq/lyra-fork/releases/",
+            "https://github.com/aphelionhq/lyra/../../other/project/",
         ] {
             let release = Release { tag_name: "2.0.0".into(), html_url: url.into() };
             assert!(release_info(&Version::new(1, 0, 0), Some(release)).is_err());

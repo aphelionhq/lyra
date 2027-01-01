@@ -9,10 +9,10 @@
   Ad blocking, miniplayer, media keys, Discord, Last.fm and a companion API for macOS, Windows and Linux, in the WebView your system already has.
 </p>
 
-[![Last Commit](https://img.shields.io/github/last-commit/aphelionhq/ytm-desktop/develop?style=flat-square&logo=github)](https://github.com/aphelionhq/ytm-desktop/commits/develop)
-[![GitHub Stars](https://img.shields.io/github/stars/aphelionhq/ytm-desktop?style=flat-square&logo=github)](https://github.com/aphelionhq/ytm-desktop/stargazers)
-[![Release](https://img.shields.io/github/v/release/aphelionhq/ytm-desktop?style=flat-square&logo=github)](https://github.com/aphelionhq/ytm-desktop/releases)
-[![CI](https://img.shields.io/github/actions/workflow/status/aphelionhq/ytm-desktop/ci.yml?branch=develop&style=flat-square&label=CI)](https://github.com/aphelionhq/ytm-desktop/actions/workflows/ci.yml)
+[![Last Commit](https://img.shields.io/github/last-commit/aphelionhq/lyra/develop?style=flat-square&logo=github)](https://github.com/aphelionhq/lyra/commits/develop)
+[![GitHub Stars](https://img.shields.io/github/stars/aphelionhq/lyra?style=flat-square&logo=github)](https://github.com/aphelionhq/lyra/stargazers)
+[![Release](https://img.shields.io/github/v/release/aphelionhq/lyra?style=flat-square&logo=github)](https://github.com/aphelionhq/lyra/releases)
+[![CI](https://img.shields.io/github/actions/workflow/status/aphelionhq/lyra/ci.yml?branch=develop&style=flat-square&label=CI)](https://github.com/aphelionhq/lyra/actions/workflows/ci.yml)
 [![Rust](https://img.shields.io/badge/built%20with-Rust%20%2B%20Tauri%202-orange?style=flat-square&logo=rust)](Cargo.toml)
 [![License](https://img.shields.io/badge/license-GPL--3.0-lightgrey?style=flat-square)](LICENSE)
 
@@ -56,7 +56,7 @@
 
 </div>
 
-Download the file for your system from [Releases](https://github.com/aphelionhq/ytm-desktop/releases).
+Download the file for your system from [Releases](https://github.com/aphelionhq/lyra/releases).
 
 | System | File |
 | --- | --- |
@@ -84,8 +84,8 @@ lyra --miniplayer
 You need [Rust](https://rustup.rs). On Linux, also install the libraries listed in [`ci.yml`](.github/workflows/ci.yml).
 
 ```bash
-git clone https://github.com/aphelionhq/ytm-desktop.git
-cd ytm-desktop
+git clone https://github.com/aphelionhq/lyra.git
+cd lyra
 cargo run
 ```
 
@@ -117,7 +117,7 @@ The server is off until you turn it on. Once on, it can be reached from your net
 
 ```bash
 git config core.hooksPath .githooks
-scripts/new-branch.sh feat-my-change   # cuts YTM-NNN/feat-my-change from origin/develop
+scripts/new-branch.sh feat-my-change   # cuts LRA-NNN/feat-my-change from origin/develop
 cargo test
 ```
 

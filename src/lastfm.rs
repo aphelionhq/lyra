@@ -89,7 +89,7 @@ impl Client {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
             .redirect(reqwest::redirect::Policy::none())
-            .user_agent(format!("Lyra/{} (https://github.com/aphelionhq/ytm-desktop)", app.package_info().version))
+            .user_agent(format!("Lyra/{} (https://github.com/aphelionhq/lyra)", app.package_info().version))
             .build()
             .map_err(|_| "Could not initialize the Last.fm HTTP client")?;
         Ok(Self { http, key, secret, suspended })

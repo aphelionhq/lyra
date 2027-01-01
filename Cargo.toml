@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-only"
 description = "YouTube Music desktop player in Rust, a port of ytmdesktop"
-repository = "https://github.com/aphelionhq/ytm-desktop"
+repository = "https://github.com/aphelionhq/lyra"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

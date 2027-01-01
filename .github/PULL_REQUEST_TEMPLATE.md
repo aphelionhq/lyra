@@ -18,7 +18,7 @@ Commands run and what they showed (`cargo test`, `scripts/live-check.py`), and o
 
 ## Checklist
 
-- [ ] Branch is `YTM-<number>/<type>-<description>`, cut from `develop`
+- [ ] Branch is `LRA-<number>/<type>-<description>`, cut from `develop`
 - [ ] PR title follows Conventional Commits (`feat: ...`, `fix: ...`)
 - [ ] No AI co-author lines in commits (AI use may be disclosed here instead)
 - [ ] The remote page can still call only `ytm_event` and `open_window`
