@@ -17,7 +17,7 @@ for package in "$@"; do
       case "$package" in
         *.deb) list=$(dpkg-deb --fsys-tarfile "$package" | tar -tf -); prefix=./usr/lib/lyra/ ;;
         *.tar.gz) list=$(tar -tzf "$package"); prefix=usr/lib/lyra/ ;;
-        *.zip) list=$(python -m zipfile -l "$package" | awk 'NR>1 {print $1}'); prefix= ;;
+        *.zip) list=$(python3 -m zipfile -l "$package" | awk 'NR>1 {print $1}'); prefix= ;;
       esac
       grep -Fxq "${prefix}ui/settings.html" <<< "$list"
       grep -Fxq "${prefix}inject/bridge.js" <<< "$list"
