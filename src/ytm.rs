@@ -368,7 +368,7 @@ fn target(value: &Value) -> Result<Value> {
     ensure!(value.is_object(), "expected a watch target");
     let mut output = serde_json::Map::new();
     for name in ["videoId", "playlistId"] {
-        if !value[name].is_null() {
+        if !value[name].is_null() && value[name] != "" {
             let id = player::id(&value[name]).context("invalid video or playlist ID")?;
             output.insert(name.into(), json!(id));
         }
@@ -673,6 +673,12 @@ mod tests {
             command_args("changeVideo", json!({"videoId":"a-b_C", "playlistId": "RD1"})).expect("target"),
             json!(["navigate",{"watchEndpoint":{"videoId":"a-b_C","playlistId":"RD1"}}])
         );
+        // The companion schema turns null into "", as ytmdesktop does.
+        assert_eq!(
+            command_args("changeVideo", json!({"videoId":"a-b_C","playlistId":""})).unwrap(),
+            json!(["navigate",{"watchEndpoint":{"videoId":"a-b_C"}}])
+        );
+        assert!(command_args("changeVideo", json!({"videoId":"","playlistId":""})).is_err());
         for (command, args) in [
             ("changeVideo", json!({})),
             ("navigate", json!({"urlEndpoint":{"url":"https://evil.test/"}})),
