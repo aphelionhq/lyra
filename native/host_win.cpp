@@ -7,6 +7,7 @@
 #include <shellapi.h>
 #include <shellscalingapi.h>
 #include <shlobj.h>
+#include <shobjidl.h>
 #include <shlwapi.h>
 #include <wincred.h>
 #include <wrl.h>
@@ -243,7 +244,7 @@ static bool install_policy(Window &w) {
     ComPtr<ICoreWebView2_18> protocols;
     EventRegistrationToken token;
     if (FAILED(w.view.As(&resources)) || FAILED(w.view.As(&downloads)) || FAILED(w.view.As(&protocols))) return false;
-    return SUCCEEDED(v->add_NavigationStarting(Callback<ICoreWebView2NavigationStartingEventHandler>([&w](auto *, auto *a) -> HRESULT {
+    return SUCCEEDED(v->add_NavigationStarting(Callback<ICoreWebView2NavigationStartingEventHandler>([&w](ICoreWebView2 *, ICoreWebView2NavigationStartingEventArgs *a) -> HRESULT {
         LPWSTR p = nullptr;
         a->get_Uri(&p);
         auto url = take(p);
@@ -253,12 +254,12 @@ static bool install_policy(Window &w) {
         event("load", w.label, "started", utf8(url));
         return S_OK;
     }).Get(), &token)) &&
-    SUCCEEDED(v->add_FrameNavigationStarting(Callback<ICoreWebView2NavigationStartingEventHandler>([&w](auto *, auto *a) -> HRESULT {
+    SUCCEEDED(v->add_FrameNavigationStarting(Callback<ICoreWebView2NavigationStartingEventHandler>([&w](ICoreWebView2 *, ICoreWebView2NavigationStartingEventArgs *a) -> HRESULT {
         LPWSTR p = nullptr;
         a->get_Uri(&p);
         return allowed(w, take(p)) ? S_OK : a->put_Cancel(TRUE);
     }).Get(), &token)) &&
-    SUCCEEDED(v->add_NavigationCompleted(Callback<ICoreWebView2NavigationCompletedEventHandler>([&w](auto *, auto *a) -> HRESULT {
+    SUCCEEDED(v->add_NavigationCompleted(Callback<ICoreWebView2NavigationCompletedEventHandler>([&w](ICoreWebView2 *, ICoreWebView2NavigationCompletedEventArgs *a) -> HRESULT {
         BOOL ok = FALSE;
         a->get_IsSuccess(&ok);
         COREWEBVIEW2_WEB_ERROR_STATUS status{};
@@ -269,13 +270,13 @@ static bool install_policy(Window &w) {
         }
         return S_OK;
     }).Get(), &token)) &&
-    SUCCEEDED(v->add_SourceChanged(Callback<ICoreWebView2SourceChangedEventHandler>([&w](auto *sender, auto *) -> HRESULT {
+    SUCCEEDED(v->add_SourceChanged(Callback<ICoreWebView2SourceChangedEventHandler>([&w](ICoreWebView2 *sender, ICoreWebView2SourceChangedEventArgs *) -> HRESULT {
         LPWSTR p = nullptr;
         if (SUCCEEDED(sender->get_Source(&p))) w.url = take(p);
         return S_OK;
     }).Get(), &token)) &&
     /* The view's event is main-frame only. Do not subscribe to the frame's event. */
-    SUCCEEDED(v->add_WebMessageReceived(Callback<ICoreWebView2WebMessageReceivedEventHandler>([&w](auto *, auto *a) -> HRESULT {
+    SUCCEEDED(v->add_WebMessageReceived(Callback<ICoreWebView2WebMessageReceivedEventHandler>([&w](ICoreWebView2 *, ICoreWebView2WebMessageReceivedEventArgs *a) -> HRESULT {
         LPWSTR source = nullptr, message = nullptr;
         if (FAILED(a->get_Source(&source))) return S_OK;
         auto url = take(source);
@@ -287,26 +288,26 @@ static bool install_policy(Window &w) {
         }
         return S_OK;
     }).Get(), &token)) &&
-    SUCCEEDED(v->add_NewWindowRequested(Callback<ICoreWebView2NewWindowRequestedEventHandler>([&w](auto *, auto *a) -> HRESULT {
+    SUCCEEDED(v->add_NewWindowRequested(Callback<ICoreWebView2NewWindowRequestedEventHandler>([&w](ICoreWebView2 *, ICoreWebView2NewWindowRequestedEventArgs *a) -> HRESULT {
         LPWSTR p = nullptr;
         a->get_Uri(&p);
         event("external", w.label, {}, utf8(take(p)));
         return a->put_Handled(TRUE);
     }).Get(), &token)) &&
-    SUCCEEDED(v->add_PermissionRequested(Callback<ICoreWebView2PermissionRequestedEventHandler>([](auto *, auto *a) -> HRESULT {
+    SUCCEEDED(v->add_PermissionRequested(Callback<ICoreWebView2PermissionRequestedEventHandler>([](ICoreWebView2 *, ICoreWebView2PermissionRequestedEventArgs *a) -> HRESULT {
         ComPtr<ICoreWebView2PermissionRequestedEventArgs3> args;
         if (SUCCEEDED(a->QueryInterface(IID_PPV_ARGS(&args)))) args->put_SavesInProfile(FALSE);
         return a->put_State(COREWEBVIEW2_PERMISSION_STATE_DENY);
     }).Get(), &token)) &&
-    SUCCEEDED(downloads->add_DownloadStarting(Callback<ICoreWebView2DownloadStartingEventHandler>([](auto *, auto *a) -> HRESULT {
+    SUCCEEDED(downloads->add_DownloadStarting(Callback<ICoreWebView2DownloadStartingEventHandler>([](ICoreWebView2 *, ICoreWebView2DownloadStartingEventArgs *a) -> HRESULT {
         a->put_Handled(TRUE); return a->put_Cancel(TRUE);
     }).Get(), &token)) &&
-    SUCCEEDED(protocols->add_LaunchingExternalUriScheme(Callback<ICoreWebView2LaunchingExternalUriSchemeEventHandler>([](auto *, auto *a) -> HRESULT {
+    SUCCEEDED(protocols->add_LaunchingExternalUriScheme(Callback<ICoreWebView2LaunchingExternalUriSchemeEventHandler>([](ICoreWebView2 *, ICoreWebView2LaunchingExternalUriSchemeEventArgs *a) -> HRESULT {
         return a->put_Cancel(TRUE);
     }).Get(), &token)) &&
     SUCCEEDED(resources->AddWebResourceRequestedFilterWithRequestSourceKinds(L"lyra:*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
         COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL)) &&
-    SUCCEEDED(v->add_WebResourceRequested(Callback<ICoreWebView2WebResourceRequestedEventHandler>([](auto *, auto *a) { return asset_request(a); }).Get(), &token));
+    SUCCEEDED(v->add_WebResourceRequested(Callback<ICoreWebView2WebResourceRequestedEventHandler>([](ICoreWebView2 *, ICoreWebView2WebResourceRequestedEventArgs *a) { return asset_request(a); }).Get(), &token));
 }
 
 static string field(const std::vector<string> &opts, const string &key, const string &fallback = {}) {
@@ -354,7 +355,7 @@ static int open_window(const string &id, const string &value) {
     windows.emplace(id, w);
     std::weak_ptr<Window> weak = w;
     HRESULT hr = environment->CreateCoreWebView2Controller(w->hwnd,
-        Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>([weak](HRESULT result, auto *controller) -> HRESULT {
+        Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>([weak](HRESULT result, ICoreWebView2Controller *controller) -> HRESULT {
             auto w = weak.lock();
             if (!w) { if (controller) controller->Close(); return S_OK; }
             if (FAILED(result) || !controller) { fail_open(w); return S_OK; }
@@ -440,7 +441,7 @@ int32_t lyra_host_init(const uint8_t *dir, size_t dn, const uint8_t *args, size_
     auto status = std::make_shared<HRESULT>(E_PENDING);
     auto profile = path + L"\\webview2";
     auto hr = CreateCoreWebView2EnvironmentWithOptions(nullptr, profile.c_str(), options.Get(),
-        Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>([status](HRESULT result, auto *env) -> HRESULT {
+        Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>([status](HRESULT result, ICoreWebView2Environment *env) -> HRESULT {
             if (SUCCEEDED(result)) environment = env;
             *status = result;
             return S_OK;
@@ -523,14 +524,13 @@ static int shortcut(const string &id, const string &value) {
     shortcuts.emplace(slot, id);
     return LYRA_OK;
 }
-static bool launch(const wstring &args, HANDLE *new_process = nullptr) {
+static bool launch() {
     STARTUPINFOW startup{};
     startup.cb = sizeof(startup);
     PROCESS_INFORMATION p{};
-    wstring command = L"\"" + exe + L"\"" + args;
+    wstring command = L"\"" + exe + L"\"";
     if (!CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, &p)) return false;
-    if (new_process) *new_process = p.hProcess;
-    else CloseHandle(p.hProcess);
+    CloseHandle(p.hProcess);
     CloseHandle(p.hThread);
     return true;
 }
@@ -562,13 +562,33 @@ static int pick(const string &id, const string &extension) {
     return LYRA_OK;
 }
 
+static int progress(HWND window, const string &value) {
+    auto fields = split(value, ' ');
+    TBPFLAG state = TBPF_NOPROGRESS;
+    unsigned long percent = 0;
+    if (value != "none") {
+        if (fields.size() != 2 || fields[1].empty() || fields[1].find_first_not_of("0123456789") != string::npos)
+            return LYRA_FAILED;
+        if (fields[0] == "normal") state = TBPF_NORMAL;
+        else if (fields[0] == "paused") state = TBPF_PAUSED;
+        else return LYRA_FAILED;
+        percent = strtoul(fields[1].c_str(), nullptr, 10);
+        if (percent > 100) return LYRA_FAILED;
+    }
+    ComPtr<ITaskbarList3> bar;
+    if (FAILED(CoCreateInstance(__uuidof(TaskbarList), nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&bar))) || FAILED(bar->HrInit()))
+        return LYRA_UNSUPPORTED;
+    if (FAILED(bar->SetProgressState(window, state))) return LYRA_FAILED;
+    return state == TBPF_NOPROGRESS || SUCCEEDED(bar->SetProgressValue(window, percent, 100)) ? LYRA_OK : LYRA_FAILED;
+}
+
 int32_t lyra_host_call(const uint8_t *op, size_t on, const uint8_t *target, size_t tn, const uint8_t *data, size_t dn) {
     if (exiting || !environment) return LYRA_FAILED;
-    const auto name = bytes(op, on), id = bytes(target, tn), value = bytes(data, dn);
+    const auto name = bytes(op, on), id = bytes(target, tn);
     if (name.find('\0') != string::npos || id.find('\0') != string::npos) return LYRA_FAILED;
     if (name == "asset") {
         if (id.empty() || id[0] == '/' || id.find_first_of("?#\\") != string::npos || dn > UINT_MAX) return LYRA_FAILED;
-        assets[id] = value;
+        assets[id] = bytes(data, dn);
         return LYRA_OK;
     }
     if (name == "secret") {
@@ -583,6 +603,7 @@ int32_t lyra_host_call(const uint8_t *op, size_t on, const uint8_t *target, size
         credential.Persist = CRED_PERSIST_LOCAL_MACHINE;
         return CredWriteW(&credential, 0) ? LYRA_OK : LYRA_FAILED;
     }
+    const auto value = bytes(data, dn);
     if (value.find('\0') != string::npos || (!value.empty() && wide(value).empty())) return LYRA_FAILED;
     if (name == "frames" || name == "script") {
         if (windows.count(id)) return LYRA_FAILED;
@@ -602,18 +623,19 @@ int32_t lyra_host_call(const uint8_t *op, size_t on, const uint8_t *target, size
         instance = nullptr;
         DestroyWindow(receiver);
         receiver = nullptr;
-        if (!launch(L"")) { event("quit"); return LYRA_FAILED; }
+        if (!launch()) { event("quit"); return LYRA_FAILED; }
         event("quit");
     } else if (name == "browser") {
         const auto url = wide(value);
         auto u = parse_uri(url);
         if (_wcsicmp(u.scheme.c_str(), L"https") || u.host.empty()) return LYRA_FAILED;
         return reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) > 32 ? LYRA_OK : LYRA_FAILED;
-    } else if (name == "appmenu" || name == "notify" || name == "progress" || name == "free") return LYRA_UNSUPPORTED;
+    } else if (name == "appmenu" || name == "notify" || name == "free") return LYRA_UNSUPPORTED;
     else {
         auto it = windows.find(id);
         if (it == windows.end()) return LYRA_FAILED;
         auto &w = *it->second;
+        if (name == "progress") return progress(w.hwnd, value);
         if (name == "show") ShowWindow(w.hwnd, SW_SHOW);
         else if (name == "hide") ShowWindow(w.hwnd, SW_HIDE);
         else if (name == "focus") { ShowWindow(w.hwnd, IsIconic(w.hwnd) ? SW_RESTORE : SW_SHOW); SetForegroundWindow(w.hwnd); }

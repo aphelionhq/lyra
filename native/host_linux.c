@@ -419,11 +419,12 @@ int32_t lyra_host_init(const uint8_t *dir, size_t dn, const uint8_t *args, size_
 }
 
 static gboolean timeout_expired(gpointer expired) { *(gboolean *)expired = TRUE; return G_SOURCE_REMOVE; }
-static gboolean wake_ready(gpointer unused) { (void)unused; g_atomic_int_set(&awakened, 1); return G_SOURCE_REMOVE; }
 static gint wake_pending;
 static gboolean wake_dispatch(gpointer unused) {
+    (void)unused;
     g_atomic_int_set(&wake_pending, 0);
-    return wake_ready(unused);
+    g_atomic_int_set(&awakened, 1);
+    return G_SOURCE_REMOVE;
 }
 void lyra_host_wake(void) {
     if (g_atomic_int_compare_and_exchange(&wake_pending, 0, 1))
@@ -564,9 +565,10 @@ int32_t lyra_host_call(const uint8_t *op, size_t on, const uint8_t *target, size
         return g_app_info_launch_default_for_uri(value, NULL, NULL) ? LYRA_OK : LYRA_FAILED;
     } else if (OP("restart")) {
         g_autofree char *exe = exe_path();
+        GDBusConnection *bus = g_application_get_dbus_connection(app);
+        g_dbus_connection_set_exit_on_close(bus, FALSE);
+        if (!g_dbus_connection_close_sync(bus, NULL, NULL)) return LYRA_FAILED;
         if (!exe || !g_spawn_async(NULL, (char *[]){exe, NULL}, NULL, G_SPAWN_DEFAULT, NULL, NULL, NULL, NULL)) return LYRA_FAILED;
-        /* Let the replacement take the bus name before it invokes host_init. */
-        g_dbus_connection_close_sync(g_application_get_dbus_connection(app), NULL, NULL);
         event("quit", "", "", "");
     } else {
         LyraWindow *w = g_hash_table_lookup(windows, id);

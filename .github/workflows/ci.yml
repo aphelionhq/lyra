@@ -29,6 +29,8 @@ jobs:
       MACOSX_DEPLOYMENT_TARGET: '15.0'
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
@@ -45,9 +47,22 @@ jobs:
         run: |
           $llvm = Join-Path $env:ProgramFiles 'LLVM/bin'
           if (!(Test-Path "$llvm/clang.exe") -or !(Test-Path "$llvm/lld-link.exe")) { throw 'LLVM and lld-link required' }
+          $vswhere = "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          Import-Module (Join-Path $vs 'Common7/Tools/Microsoft.VisualStudio.DevShell.dll')
+          Enter-VsDevShell -VsInstallPath $vs -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+          foreach ($name in 'INCLUDE', 'LIB', 'LIBPATH', 'WindowsSdkDir', 'WindowsSDKVersion', 'VCToolsInstallDir') {
+            "$name=$([Environment]::GetEnvironmentVariable($name))" >> $env:GITHUB_ENV
+          }
           $llvm | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
           "BLOOD_CC=$llvm/clang.exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           ./scripts/setup-webview2.ps1
+          & "$llvm/clang++.exe" -std=c++17 -fsyntax-only -Wno-comment -I native/webview2/include native/host_win.cpp
+      - if: runner.os == 'Linux'
+        name: Check native Linux host syntax
+        run: |
+          clang-18 -fsyntax-only -Wall -Wextra -Werror -Wno-comment \
+            $(pkg-config --cflags gtk+-3.0 webkit2gtk-4.1 ayatana-appindicator3-0.1 libsecret-1 x11) native/host_linux.c
       - name: Install and verify Blood 0.0.30
         shell: bash
         run: python scripts/install-blood.py "$RUNNER_TEMP/lyra-blood"
