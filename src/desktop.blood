@@ -92,6 +92,7 @@ pub fn open_desktop(config: Config, label: str) needs { CoreHost } fails { Bridg
     let props = if mini { "title=Lyra Miniplayer\nwidth=320\nheight=440\nmin_width=270\nmin_height=340\ndecorations=0\non_top=1\n" }
         else { "title=Lyra Settings\nwidth=760\nheight=620\nmin_width=380\nmin_height=340\ndecorations=1\n" }
     desktop_call("frames", label, "lyra://app/$label.html\n")
+    desktop_call("main_frames", label, "lyra://app/$label.html\n")
     if CoreHost.call("open", label, "url=lyra://app/$label.html\n$props\nvisible=0\nresizable=1\ndevtools=${flag(config.developer.enable_dev_tools)}\n") != 0 {
         fail BridgeError { message: "could not open desktop window" }
     }

@@ -372,12 +372,11 @@ pub fn handle_host_event(mut app: App, event: str, now: u64) needs { CoreHost, s
         },
         "link" => queue_link(mut app, body, now),
         "launch" => {
-            queue_link(mut app, body, now)
             let action = ""
             for arg in body.lines() {
                 if arg.starts_with("--") { action = arg[2..arg.len()].clone(); break }
             }
-            if !action.is_empty() { menu(mut app, action) } else if app.pending_link.is_none() { show_main() }
+            if !action.is_empty() { menu(mut app, action) } else { show_main() }
         },
         _ => {},
     }
@@ -501,18 +500,29 @@ priv fn open_main(mut app: App, root: str) needs { CoreHost, std.sys.Fs } fails 
     app.memory.shortcuts_failed = register_shortcuts(move config.shortcuts.clone())
 }
 
-priv fn asset_root(exe: str) -> str needs { std.sys.Fs } {
-    let dir = std.path.parent(exe) ?? "."
-    let contents = std.path.parent(dir) ?? "."
-    let resources = std.path.join(contents, "Resources")
-    if std.os.macos() && (std.sys.Fs.exists(std.path.join(resources, "inject/bridge.js")) ?? false) { return resources }
-    dir
+priv fn has_assets(root: str) -> bool needs { std.sys.Fs } {
+    let ui = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(std.path.join(root, "ui"))) ?? { return false }
+    let inject = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(std.path.join(root, "inject"))) ?? { return false }
+    ui.kind == .Dir && inject.kind == .Dir
 }
 
-priv fn start() -> u8 needs { Host, HostWake, std.os.Libc, std.sys.Threads, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+priv fn asset_root(exe: str) -> str needs { std.sys.Fs } fails { BridgeError } {
+    if !exe.is_empty() {
+        let dir = std.path.parent(exe) ?? ""
+        let contents = std.path.parent(dir) ?? ""
+        let resources = std.path.join(contents, "Resources")
+        if !contents.is_empty() && has_assets(resources) { return resources }
+        if !dir.is_empty() && has_assets(dir) { return dir }
+    }
+    if has_assets("/usr/share/lyra") { return "/usr/share/lyra" }
+    // blood run starts in the package directory.
+    if (std.sys.Fs.exists("package.blood") ?? false) && has_assets(".") { return "." }
+    fail BridgeError { message: "could not find Lyra assets: expected ui/ and inject/ beside the executable, in Contents/Resources, /usr/share/lyra, or the Blood package folder" }
+}
+
+priv fn start() -> u8 needs { Host, HostWake, std.sys.Threads, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
     let dir = config_dir() catch { ConfigError { message } => { std.sys.Stdio.eprintln("Lyra: $message"); return 1 } }
     let argv = std.os.args()
-    let invoked = if std.os.argv0_bytes() is .Some(bytes) { bytes.to_str() ?? "" } else { "" }
     let lines = std.text.join(argv, "\n")
     let rc = Host.init(std.bytes.of_str(dir), std.bytes.of_str(lines))
     if rc == 1 { return 0 }
@@ -521,9 +531,8 @@ priv fn start() -> u8 needs { Host, HostWake, std.os.Libc, std.sys.Threads, std.
     let app = App.new(move config)
     provide { NativeCoreHost } {
         let resolved = CoreHost.query("exe", "")
-        let root = asset_root(if resolved.is_empty() { invoked } else { resolved })
+        let root = asset_root(resolved) catch { BridgeError { message } => { std.sys.Stdio.eprintln("Lyra: $message"); desktop_call("exit", ""); return 1 } }
         open_main(mut app, root) catch { BridgeError { message } => { std.sys.Stdio.eprintln("Lyra: $message"); desktop_call("exit", ""); return 1 } }
-        queue_link(mut app, lines, std.sys.Clock.now())
         let paths = std.sync.Channel.unbounded<Option<str>>()
         let changes = std.sync.Channel.new<str>(8)
         defer changes.release()
@@ -537,5 +546,5 @@ priv fn start() -> u8 needs { Host, HostWake, std.os.Libc, std.sys.Threads, std.
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, Host, HostWake, std.os.Libc, std.sys.Threads.Live } { start() }
+    provide { std.sys.Host, Host, HostWake, std.sys.Threads.Live } { start() }
 }
