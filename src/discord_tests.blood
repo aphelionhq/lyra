@@ -1,0 +1,87 @@
+namespace lyra
+
+test "Discord codec handles split and coalesced frames" {
+    let frame = discord_encode(1, "{}")?
+    assert frame.view_of().to_vec() == [1u8, 0, 0, 0, 2, 0, 0, 0, 123, 125]
+    let raw = frame.view_of()
+    let buffer = std.bytes.Bytes.new()
+    buffer.push_bytes(raw[0..9])
+    assert discord_decode(mut buffer)?.is_none()
+    buffer.push_bytes(raw[9..10])
+    buffer.push_bytes(discord_encode(3, "ping")?.view_of())
+    assert discord_decode(mut buffer)? == .Some((1u32, std.bytes.of_str("{}")))
+    assert discord_decode(mut buffer)? == .Some((3u32, std.bytes.of_str("ping")))
+    assert buffer.is_empty()
+}
+
+test "Discord rejects excess length before reading the body" {
+    let buffer = std.bytes.Bytes.new()
+    buffer.push_u32_le(0)
+    buffer.push_u32_le((DISCORD_MAX + 1).to_u32())
+    assert (try discord_decode(mut buffer)).is_err()
+    assert (try discord_encode(1, Vec.filled(DISCORD_MAX + 1, 0u8))).is_err()
+}
+
+test "Discord reserves one presence clear per rate-limit window" {
+    let sec = DISCORD_SECOND
+    let sent: Vec<u64> = [0u64, sec, 2 * sec, 3 * sec]
+    assert discord_slot(mut sent, 19 * sec) == 20 * sec
+    sent.push(19 * sec)
+    assert discord_slot(mut sent, 20 * sec) == 21 * sec
+    assert discord_slot(mut sent, 21 * sec) == 21 * sec
+    assert sent.len() == 3
+}
+
+test "Discord payload tracks playback and upstream assets" {
+    let player = integration_test_song(60)
+    let .Some(song) = player.video_details else { assert false
+        return }
+    let track = song.clone()
+    track.id = "song"
+    track.title = "A"
+    player.video_details = .Some(move track)
+    player.video_progress = 12.9
+    let playing = std.json.encode(discord_activity(player, 50_000, true))
+    let root = std.json.Cursor.new(playing)
+    let times = root.field("timestamps")?
+    assert times.field("start")?.as_i64()? == 38_000
+    assert times.field("end")?.as_i64()? == 98_000
+    assert root.field("details")?.as_str()? == "A​"
+    assert root.field("assets")?.field("small_image")?.as_str()? == "play-border"
+    assert root.field("buttons")?.index(0)?.field("url")?.as_str()? == "lyra://play/song"
+    player.track_state = PAUSED
+    let paused = std.json.encode(discord_activity(player, 50_000, false))
+    let root = std.json.Cursor.new(paused)
+    assert root.get_field("timestamps")?.is_none()
+    let assets = root.field("assets")?
+    assert assets.field("small_text")?.as_str()? == "Paused"
+    assert assets.get_field("small_image")?.is_none()
+    player.has_full_metadata = false
+    assert discord_activity(player, 50_000, true).is_none()
+}
+
+@target(os = "macos", os = "linux")
+test "Discord fake socket handles PING and READY and sends activity clear" {
+    provide { std.sys.Host } {
+        let (client, server) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move client)
+        defer std.sys.Net.close_quiet(move server)
+        let unread = std.bytes.Bytes.new()
+        discord_send(server, 3, "ping")?
+        discord_send(server, 1, "{\"evt\":\"READY\"}")?
+        discord_read(client, mut unread)?
+        assert discord_frames(client, mut unread, true)?
+        discord_read(server, mut unread)?
+        assert discord_decode(mut unread)? == .Some((4u32, std.bytes.of_str("ping")))
+        discord_set(client, .None, 123, "fixture")?
+        discord_read(server, mut unread)?
+        let .Some((op, payload)) = discord_decode(mut unread)? else { assert false
+            return }
+        assert op == 1
+        let root = std.json.Cursor.new(payload)
+        assert root.str_or("cmd", "")? == "SET_ACTIVITY"
+        let args = root.field("args")?
+        assert args.u64_or("pid", 0)? == 123
+        assert args.get_field("activity")?.is_none()
+    }
+}
