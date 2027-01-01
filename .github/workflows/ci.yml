@@ -61,7 +61,6 @@ jobs:
         shell: bash
         run: python scripts/install-blood.py "$RUNNER_TEMP/lyra-blood"
       - run: blood check
-      - run: blood lint
       - run: blood test
       - name: Build, package and verify Lyra
         shell: bash
@@ -83,6 +82,7 @@ jobs:
           name: lyra-${{ matrix.os }}-${{ matrix.arch }}
           path: dist/lyra-*
           if-no-files-found: error
+      - run: blood lint
 
   publish:
     if: startsWith(github.ref, 'refs/tags/v')
