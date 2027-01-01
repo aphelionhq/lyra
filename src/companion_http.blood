@@ -88,8 +88,8 @@ priv fn single(value: std.json.Value) -> std.json.Value {
     value.clone()
 }
 
-priv fn coercible_string(value: std.json.Value) -> Option<str> {
-    let item = single(value)
+priv fn coercible_string(raw: std.json.Value) -> Option<str> {
+    let item = single(raw)
     match item {
         .Null => .Some(""),
         .Str { value } => .Some(value.clone()),
@@ -123,8 +123,8 @@ priv fn radix_number(s: str, base: u64) -> Option<f64> {
     .Some(number.to_f64())
 }
 
-priv fn command_number(value: std.json.Value) -> Option<f64> {
-    let item = single(value)
+priv fn command_number(raw: std.json.Value) -> Option<f64> {
+    let item = single(raw)
     let result = match item {
         .Null => 0.0,
         .Bool { value } => if value { 1.0 } else { 0.0 },
@@ -274,6 +274,7 @@ priv fn live_command(cmd: ValidCommand, player: PlayerState) -> Result<ValidComm
 }
 
 priv struct RateEntry { route: str, key: str, until: u64, count: u64 }
+@derive(Copy)
 priv struct Rate { max: u64, remaining: u64, reset: u64, exceeded: bool }
 
 priv fn companion_limit(mut counts: Vec<RateEntry>, route: str, key: str, now: u64, max: u64, sec: u64) -> Rate {
