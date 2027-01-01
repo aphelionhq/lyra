@@ -48,8 +48,9 @@ uint64_t lyra_host_query(const uint8_t *name, size_t name_len, const uint8_t *ta
  * external label             body: URL of a new window or a refused main-frame page. Nothing was opened.
  * menu     id                a menu or tray item. Clicking the tray icon sends the id "tray".
  * shortcut id                a registered global shortcut was pressed
- * link                       body: a lyra:// or ytmd:// URL
- * launch                     body: arguments of a second launch, separated by '\n'
+ * link                       body: a lyra:// or ytmd:// URL. The host sends one for every such argument of
+ *                            init and of a second launch, and for links the system delivers
+ * launch                     body: arguments of a second launch, separated by '\n'. Only shows the window
  * theme           light|dark
  * file     id                body: path picked by "pick"
  * quit                       the system or the user wants Lyra to end
