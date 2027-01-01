@@ -58,8 +58,17 @@ uint64_t lyra_host_query(const uint8_t *name, size_t name_len, const uint8_t *ta
  *
  * asset     path   bytes of a local page, served at lyra://app/<path> with the strict CSP of ui/*.html
  * script    label  document-start script of the next window with that label, main frame only
- * frames    label  one allowed URL prefix per line. "https://*.google.com/" covers the host and its
- *                  subdomains. Checked for every frame, before a page loads.
+ * frames    label  allowed pages, one rule per line, checked for every frame before a page loads.
+ *                  Replaces the earlier list. Without a list nothing but lyra://app/ loads.
+ * main_frames label  same syntax. The main frame needs a match here and in `frames`. Unset: `frames` only.
+ *                  May change at any time, such as during a sign-in. A refused main-frame page sends "external".
+ *
+ *   Rule: "about:blank" and "about:srcdoc" match exactly. Others are scheme://host/path. Parse the URL,
+ *   never compare it as text: the scheme and host are equal without regard to case, "*." before the host
+ *   also covers the host itself and its subdomains (a.google.com, not evilgoogle.com), and the URL has no
+ *   user, no password and no port. A path that ends in "/" is a prefix, any other path is exact. The query
+ *   and fragment are ignored. A URL that cannot be parsed is refused.
+ *
  * open      label  url= title= width= height= min_width= min_height= x= y= (optional) maximized=0|1
  *                  visible=0|1 minimized=0|1 decorations=0|1 on_top=0|1 resizable=0|1 devtools=0|1
  *                  user_agent= (optional)
