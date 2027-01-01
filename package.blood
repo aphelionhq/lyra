@@ -1,0 +1,16 @@
+Package {
+    name: "lyra"
+    version: "0.2.0"
+    toolchain: "0.0.30"
+    src: "src"
+    entry: "lyra.main"
+    ffi: Ffi {
+        symbols: ["lyra_host_*"]
+        common: Link { include_dirs: ["native"] }
+        macos: Link {
+            c_sources: ["native/host_mac.m"]
+            c_flags: ["-fobjc-arc"]
+            frameworks: ["AppKit", "WebKit", "Carbon", "Security", "ServiceManagement", "UserNotifications"]
+        }
+    }
+}

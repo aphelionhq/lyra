@@ -1,0 +1,13 @@
+/// The native host, see native/host.h. Main thread only, except `HostWake`.
+namespace lyra
+
+pub extern service Host {
+    fn init(data_dir: [u8], args: [u8]) -> i32 = "lyra_host_init"
+    fn pump(timeout_ms: u32, mut out: [u8]) -> u64 = "lyra_host_pump"
+    fn call(op: [u8], target: [u8], payload: [u8]) -> i32 = "lyra_host_call"
+    fn query(name: [u8], target: [u8], mut out: [u8]) -> u64 = "lyra_host_query"
+}
+
+pub shareable extern service HostWake {
+    fn wake() = "lyra_host_wake"
+}
