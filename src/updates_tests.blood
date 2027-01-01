@@ -19,12 +19,11 @@ test "updates reject a different repository and normalized path escape" {
 // Opt-in so ordinary unit tests work offline and send no external requests.
 test "updates native HTTPS smoke" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        if std.sys.Env.var("LYRA_TEST_HTTPS") == .Some("1") {
-            provide { IntegrationHttps } {
-                let info = update_at(UPDATE_ENDPOINT, VERSION)?
-                assert info.current == VERSION
-            }
-        }
+        let info = if std.sys.Env.var("LYRA_TEST_HTTPS") == .Some("1") {
+            provide { IntegrationHttps } { update_at(UPDATE_ENDPOINT, VERSION)? }
+        } else { release_info(VERSION, .None)? }
+        assert info.current == VERSION
+        assert !info.available || info.url.is_some()
     }
 }
 
