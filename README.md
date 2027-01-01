@@ -81,7 +81,7 @@ Download the file for your system from [Releases](https://github.com/aphelionhq/
 | System | File |
 | --- | --- |
 | Windows 10 and 11 | `*-setup.exe` or `*.msi` |
-| macOS 12 and later | `*_universal.dmg` |
+| macOS 12 and later | `*-macos-universal.dmg` |
 | Debian, Ubuntu, Mint | `*.deb` |
 | Fedora, openSUSE, RHEL | `*.rpm` |
 | Other Linux | `*.AppImage` or `*.tar.gz` |
