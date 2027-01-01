@@ -93,8 +93,10 @@ static std::vector<string> split(const string &s, char sep) {
         start = end + 1;
     }
 }
-static void links(const string &args) {
-    for (const auto &arg : split(args, '\n'))
+static void links(const string &args, bool first = false) {
+    auto list = split(args, '\n');
+    if (first && std::find(list.begin(), list.end(), "--lyra-native-restart") != list.end()) return;
+    for (const auto &arg : list)
         if (!_strnicmp(arg.c_str(), "lyra://", 7) || !_strnicmp(arg.c_str(), "ytmd://", 7)) event("link", {}, {}, arg);
 }
 static string theme() {
@@ -469,6 +471,8 @@ int32_t lyra_host_init(const uint8_t *dir, size_t dn, const uint8_t *args, size_
     if (!environment) return *status == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) ? LYRA_UNSUPPORTED : LYRA_FAILED;
     LPWSTR version = nullptr;
     if (SUCCEEDED(environment->get_BrowserVersionString(&version))) webview_version = take(version);
+    auto initial = bytes(args, an);
+    if (!initial.empty() && initial.find('\0') == string::npos && !wide(initial).empty()) links(initial, true);
     return LYRA_OK;
 }
 void lyra_host_wake(void) { if (wake_event) SetEvent(wake_event); }
@@ -541,7 +545,7 @@ static bool launch() {
     STARTUPINFOW startup{};
     startup.cb = sizeof(startup);
     PROCESS_INFORMATION p{};
-    wstring command = L"\"" + exe + L"\"";
+    wstring command = L"\"" + exe + L"\" --lyra-native-restart";
     if (!CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, &p)) return false;
     CloseHandle(p.hProcess);
     CloseHandle(p.hThread);

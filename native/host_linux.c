@@ -286,9 +286,9 @@ static int open_window(const char *label, const char *payload) {
     return LYRA_OK;
 }
 
-static void forward_args(const char *args) {
-    event("launch", "", "", args);
+static void args_links(const char *args, gboolean first) {
     g_auto(GStrv) lines = g_strsplit(args, "\n", -1);
+    if (first && g_strv_contains((const gchar *const *)lines, "--lyra-native-restart")) return;
     for (char **s = lines; *s; ++s)
         if (is_link(*s)) event("link", "", "", *s);
 }
@@ -298,7 +298,8 @@ static void remote_launch(GApplication *a, const char *name, GVariant *args, gpo
     const char *bytes = g_variant_get_fixed_array(args, &len, 1);
     if (len > MESSAGE_LIMIT || (len && (memchr(bytes, 0, len) || !g_utf8_validate(bytes, len, NULL)))) return;
     g_autofree char *value = g_strndup(len ? bytes : "", len);
-    forward_args(value);
+    event("launch", "", "", value);
+    args_links(value, FALSE);
 }
 static const char *theme(void) {
     gboolean dark = FALSE;
@@ -429,6 +430,10 @@ int32_t lyra_host_init(const uint8_t *dir, size_t dn, const uint8_t *args, size_
     GtkSettings *settings = gtk_settings_get_default();
     g_signal_connect(settings, "notify::gtk-theme-name", G_CALLBACK(theme_changed), NULL);
     g_signal_connect(settings, "notify::gtk-application-prefer-dark-theme", G_CALLBACK(theme_changed), NULL);
+    if (an && !memchr(args, 0, an) && g_utf8_validate((const char *)args, an, NULL)) {
+        g_autofree char *value = g_strndup((const char *)args, an);
+        args_links(value, TRUE);
+    }
     return LYRA_OK;
 }
 
@@ -587,7 +592,7 @@ int32_t lyra_host_call(const uint8_t *op, size_t on, const uint8_t *target, size
         GDBusConnection *bus = g_application_get_dbus_connection(app);
         g_dbus_connection_set_exit_on_close(bus, FALSE);
         if (!g_dbus_connection_close_sync(bus, NULL, NULL)) return LYRA_FAILED;
-        if (!exe || !g_spawn_async(NULL, (char *[]){exe, NULL}, NULL, G_SPAWN_DEFAULT, NULL, NULL, NULL, NULL)) return LYRA_FAILED;
+        if (!exe || !g_spawn_async(NULL, (char *[]){exe, "--lyra-native-restart", NULL}, NULL, G_SPAWN_DEFAULT, NULL, NULL, NULL, NULL)) return LYRA_FAILED;
         event("quit", "", "", "");
     } else {
         LyraWindow *w = g_hash_table_lookup(windows, id);
