@@ -1,0 +1,325 @@
+namespace lyra
+
+priv const MAX_COMPANION_BODY: u64 = 1_048_576
+priv const CODE_ROUTE: str = "/api/v1/auth/requestcode"
+priv const TOKEN_ROUTE: str = "/api/v1/auth/request"
+priv const STATE_ROUTE: str = "/api/v1/state"
+priv const PLAYLISTS_ROUTE: str = "/api/v1/playlists"
+priv const COMMAND_ROUTE: str = "/api/v1/command"
+
+priv fn api_error(status: u16, code: str, message: str) -> http.Response {
+    let reason = match status {
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
+        429 => "Too Many Requests",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        _ => "Internal Server Error",
+    }
+    let field = if code.is_empty() { "" } else { ",\"code\":${std.json.encode(code)}" }
+    api_json(status, "{\"statusCode\":$status,\"error\":\"$reason\",\"message\":${std.json.encode(message)}$field}")
+}
+
+priv fn api_json(status: u16, move text: str) -> http.Response {
+    http.Response.text(status, move text).with_content_type("application/json")
+}
+
+priv fn unavailable() -> http.Response {
+    api_error(503, "YOUTUBE_MUSIC_UNVAILABLE", "YouTube Music is currently unvailable")
+}
+
+priv fn internal_error() -> http.Response {
+    api_error(500, "", "An internal server error occurred")
+}
+
+priv fn body_too_large() -> http.Response {
+    api_error(413, "FST_ERR_CTP_BODY_TOO_LARGE", "Request body is too large")
+}
+
+priv fn body_invalid_json() -> http.Response {
+    api_error(400, "FST_ERR_CTP_INVALID_JSON_BODY", "Body is not valid JSON but content-type is set to 'application/json'")
+}
+
+priv fn api_body(req: http.WireRequest, rx: [u8]) -> Result<std.json.Value, http.Response> {
+    let content_type = http.header_str_opt(req, rx, "content-type") ?? ""
+    let mime = content_type.split(";")[0].trim()
+    let start = req.body.off.to_u64()
+    let size = req.body.len.to_u64()
+    let bytes = rx[start..start + size]
+    if size > MAX_COMPANION_BODY { return .Err(body_too_large()) }
+    if std.text.eq_ignore_ascii_case(mime, "text/plain") {
+        return .Ok(.Str { value: std.bytes.to_str(bytes) ?? "" })
+    }
+    if mime.is_empty() && size == 0 { return .Ok(.Null) }
+    if !std.text.eq_ignore_ascii_case(mime, "application/json") {
+        return .Err(api_error(415, "FST_ERR_CTP_INVALID_MEDIA_TYPE", "Unsupported Media Type"))
+    }
+    if size == 0 {
+        return .Err(api_error(400, "FST_ERR_CTP_EMPTY_JSON_BODY", "Body cannot be empty when content-type is set to 'application/json'"))
+    }
+    let value = std.json.Value.parse_bytes(bytes) catch { std.json.Bad { .. } => return .Err(body_invalid_json()) }
+    if poisoned(value) { return .Err(body_invalid_json()) }
+    .Ok(move value)
+}
+
+priv fn poisoned(value: std.json.Value) -> bool {
+    match value {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == "__proto__" { return true }
+                if keys[i] == "constructor" && values[i].get_view("prototype").is_some() { return true }
+                if poisoned(values[i]) { return true }
+            }
+            false
+        },
+        .List { items } => {
+            for i in 0..items.len() { if poisoned(items[i]) { return true } }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn single(value: std.json.Value) -> std.json.Value {
+    if value is .List { items } && items.len() == 1 { return items[0].clone() }
+    value.clone()
+}
+
+priv fn coercible_string(value: std.json.Value) -> Option<str> {
+    let item = single(value)
+    match item {
+        .Null => .Some(""),
+        .Str { value } => .Some(value.clone()),
+        .Bool { .. } | .Number { .. } => .Some(item.encode()),
+        _ => .None,
+    }
+}
+
+priv fn ascii_id_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+}
+
+priv fn digits(text: str) -> bool {
+    if text.is_empty() { return false }
+    for i in 0..text.len() { if text.byte(i) < '0' || text.byte(i) > '9' { return false } }
+    true
+}
+
+priv fn radix_number(s: str, base: u64) -> Option<f64> {
+    if s.len() < 3 { return .None }
+    let number: u64 = 0
+    for i in 2..s.len() {
+        let b = s.byte(i)
+        let n = if b >= '0' && b <= '9' { (b - '0').to_u64() }
+            else if b >= 'a' && b <= 'f' { (b - 'a').to_u64() + 10 }
+            else if b >= 'A' && b <= 'F' { (b - 'A').to_u64() + 10 }
+            else { return .None }
+        if n >= base || number > (std.u64.MAX - n) / base { return .None }
+        number = number * base + n
+    }
+    .Some(number.to_f64())
+}
+
+priv fn command_number(value: std.json.Value) -> Option<f64> {
+    let item = single(value)
+    let result = match item {
+        .Null => 0.0,
+        .Bool { value } => if value { 1.0 } else { 0.0 },
+        .Str { value } => {
+            if value.is_empty() { return .None }
+            let s = value.trim()
+            if s.is_empty() { 0.0 }
+            else if s.starts_with("0x") || s.starts_with("0X") { radix_number(s, 16) ?? return .None }
+            else if s.starts_with("0o") || s.starts_with("0O") { radix_number(s, 8) ?? return .None }
+            else if s.starts_with("0b") || s.starts_with("0B") { radix_number(s, 2) ?? return .None }
+            else { std.num.parse_f64(s) ?? return .None }
+        },
+        _ => item.as_f64() ?? return .None,
+    }
+    if std.f64.is_finite(result) { .Some(result) } else { .None }
+}
+
+priv struct ValidCommand { name: str, data: std.json.Value }
+
+priv fn schema_error(message: str) -> http.Response {
+    api_error(400, "FST_ERR_VALIDATION", message)
+}
+
+priv fn normalized_number(value: std.json.Value, path: str, max: f64) -> Result<std.json.Value, str> {
+    let n = command_number(value) ?? return .Err("body$path must be number")
+    if n < 0.0 { return .Err("body$path must be >= 0") }
+    if n > max { return .Err("body$path must be <= 100") }
+    if n <= 4294967295.0 && n.to_u64().to_f64() == n { return .Ok(std.json.Value.from_u64(n.to_u64())) }
+    .Ok(std.json.Value.from_f64(n))
+}
+
+priv fn command_data(name: str, value: std.json.Value) -> Result<std.json.Value, str> {
+    if name == "repeatMode" {
+        let n = value.as_f64() ?? 3.0
+        if n == -1.0 || n == 0.0 || n == 1.0 || n == 2.0 { return .Ok(value.clone()) }
+        return .Err("body/data must be equal to constant, body/data must be equal to constant, body/data must be equal to constant, body/data must be equal to constant, body/data must match a schema in anyOf")
+    }
+    if name != "changeVideo" && name != "queueAdd" && name != "queueMove" {
+        return normalized_number(value, "/data", if name == "setVolume" { 100.0 } else { std.f64.MAX })
+    }
+    let item = single(value)
+    if !item.is_object() { return .Err("body/data must be object") }
+    let index_fields: Vec<str> = match name {
+        "queueAdd" => ["index"],
+        "queueMove" => ["fromIndex", "toIndex"],
+        _ => [],
+    }
+    for key in index_fields {
+        if item.get_view(key).is_none() { return .Err("body/data must have required property '$key'") }
+    }
+    let obj = std.json.object()
+    if name != "queueMove" {
+        for key in ["videoId", "playlistId"] {
+            if item.get_view(key) is .Some(v) {
+                let text = coercible_string(v) ?? return .Err("body/data/$key must be string")
+                obj.push(key, std.json.Value.Str { value: move text })
+            }
+        }
+    }
+    for key in index_fields {
+        let field = item.get_view(key) ?? return .Err("body/data must have required property '$key'")
+        match normalized_number(field, "/data/$key", std.f64.MAX) {
+            .Err(message) => return .Err(message.clone()),
+            .Ok(n) => {
+                obj.push(key, n)
+            },
+        }
+    }
+    .Ok(std.json.ObjectBuilder.finish(move obj))
+}
+
+priv fn validate_command(value: std.json.Value) -> Result<ValidCommand, http.Response> {
+    let obj = single(value)
+    let name = (obj.get("command") ?? std.json.Value.Null).as_str() ?? ""
+    let data = obj.get_view("data")
+    let errors: Vec<str> = []
+    let commands: Vec<str> = ["playPause", "play", "pause", "volumeUp", "volumeDown", "setVolume", "mute", "unmute", "seekTo", "next", "previous", "repeatMode", "shuffle", "playQueueIndex", "changeVideo", "toggleLike", "toggleDislike", "queueAdd", "queueRemove", "queueMove"]
+    for candidate in commands {
+        let needs_data = match candidate {
+            "setVolume" | "seekTo" | "repeatMode" | "playQueueIndex" | "changeVideo" | "queueAdd" | "queueRemove" | "queueMove" => true,
+            _ => false,
+        }
+        let message = if !obj.is_object() { "body must be object" }
+            else if obj.get_view("command").is_none() { "body must have required property 'command'" }
+            else if needs_data && data.is_none() { "body must have required property 'data'" }
+            else if candidate != name { "body/command must be equal to constant" }
+            else if data is .Some(args) && needs_data {
+                match command_data(candidate, args) {
+                    .Ok(n) => return .Ok(ValidCommand { name: name.clone(), data: n.clone() }),
+                    .Err(error) => error.clone(),
+                }
+            } else { return .Ok(ValidCommand { name: name.clone(), data: .Null }) }
+        errors.push(move message)
+    }
+    errors.push("body must match a schema in anyOf")
+    .Err(schema_error(std.text.join(errors, ", ")))
+}
+
+priv fn invalid_index(index: std.json.Value, max: f64) -> Option<http.Response> {
+    if (index.as_f64() ?? 0.0) > max {
+        return .Some(api_error(400, "INVALID_QUEUE_INDEX", "'${index.encode()}' is an invalid queue index for the current queue"))
+    }
+    .None
+}
+
+priv fn live_command(cmd: ValidCommand, player: PlayerState) -> Result<ValidCommand, http.Response> {
+    let data = cmd.data
+    let video = data.get_view("videoId").is_some()
+    let playlist = data.get_view("playlistId").is_some()
+    match cmd.name {
+        "seekTo" => if player.video_details is .Some(details) {
+            if (data.as_f64() ?? 0.0) > details.duration_seconds.to_f64() {
+                return .Err(api_error(400, "INVALID_SEEK_POSITION", "Seek position '${data.encode()}' is invalid"))
+            }
+        },
+        "repeatMode" => {
+            let n = data.as_f64() ?? -1.0
+            let mode = if n == 0.0 { "NONE" } else if n == 1.0 { "ALL" } else if n == 2.0 { "ONE" } else {
+                return .Err(api_error(400, "INVALID_REPEAT_MODE", "Repeat mode '${data.encode()}' cannot be set"))
+            }
+            return .Ok(ValidCommand { name: "repeatMode", data: .Str { value: mode } })
+        },
+        "changeVideo" => {
+            if !video && !playlist { return .Err(api_error(400, "INVALID_CHANGE_REQUEST", "'videoId', 'playlistId', or both must be provided")) }
+            let wrapped = std.json.object()
+            wrapped.push("watchEndpoint", data)
+            return .Ok(ValidCommand { name: "navigate", data: std.json.ObjectBuilder.finish(move wrapped) })
+        },
+        "queueAdd" => if video == playlist { return .Err(api_error(400, "INVALID_QUEUE_ADD_REQUEST", "'videoId' or 'playlistId', must be provided")) },
+        _ => (),
+    }
+    if player.queue is .Some(queue) {
+        let len = queue.items.len().to_f64()
+        let invalid: Option<http.Response> = match cmd.name {
+            "playQueueIndex" => invalid_index(data, len + queue.automix_items.len().to_f64() - 1.0),
+            "queueAdd" => invalid_index(data.get("index") ?? std.json.Value.Null, len),
+            "queueRemove" => invalid_index(data, len - 1.0),
+            "queueMove" => {
+                let from = invalid_index(data.get("fromIndex") ?? std.json.Value.Null, len - 1.0)
+                if from.is_some() { from } else { invalid_index(data.get("toIndex") ?? std.json.Value.Null, len - 1.0) }
+            },
+            _ => .None,
+        }
+        if invalid is .Some(response) { return .Err(response.clone()) }
+    }
+    .Ok(ValidCommand { name: cmd.name.clone(), data: data.clone() })
+}
+
+priv struct RateEntry { route: str, key: str, until: u64, count: u64 }
+priv struct Rate { max: u64, remaining: u64, reset: u64, exceeded: bool }
+
+priv fn companion_limit(mut counts: Vec<RateEntry>, route: str, key: str, now: u64, max: u64, sec: u64) -> Rate {
+    let i: u64 = 0
+    let oldest: u64 = 0
+    while i < counts.len() {
+        if counts[i].until <= now {
+            let _ = counts.swap_remove(i) ?? return Rate { max, remaining: 0, reset: sec, exceeded: true }
+        } else {
+            if counts[i].route == route && counts[i].key == key {
+                let n = std.num.min(counts[i].count + 1, max + 1)
+                counts[i].count = n
+                return Rate { max, remaining: if n >= max { 0 } else { max - n }, reset: (counts[i].until - now + 999_999_999) / 1_000_000_000, exceeded: n > max }
+            }
+            if counts[i].until < counts[oldest].until { oldest = i }
+            i += 1
+        }
+    }
+    let entry = RateEntry { route: route.clone(), key: key.clone(), until: now + sec * 1_000_000_000, count: 1 }
+    if counts.len() == 5000 { counts[oldest] = move entry } else { counts.push(move entry) }
+    Rate { max, remaining: max - 1, reset: sec, exceeded: false }
+}
+
+priv fn rate_apply(rate: Rate, move response: http.Response) -> http.Response {
+    let out = if rate.exceeded {
+        let after = if rate.reset == 60 { "1 minute" } else if rate.reset == 1 { "1 second" } else { "${rate.reset} seconds" }
+        api_error(429, "", "Rate limit exceeded, retry in $after").with_header("retry-after", "${rate.reset}")
+    } else { move response }
+    out.with_header("x-ratelimit-limit", "${rate.max}").with_header("x-ratelimit-remaining", "${rate.remaining}").with_header("x-ratelimit-reset", "${rate.reset}")
+}
+
+priv fn api_cors(req: http.WireRequest, rx: [u8], enabled: bool) -> Option<http.Response> {
+    if !enabled || req.head.method != http.Method.Options { return .None }
+    if (http.header_str_opt(req, rx, "origin") ?? "").is_empty() || (http.header_str_opt(req, rx, "access-control-request-method") ?? "").is_empty() {
+        return .Some(http.Response.text(400, "Invalid Preflight Request"))
+    }
+    let response = http.Response.no_content().with_header("content-length", "0").with_header("access-control-allow-methods", "GET,HEAD,POST").with_header("vary", "Access-Control-Request-Headers")
+    if http.header_str_opt(req, rx, "access-control-request-headers") is .Some(value) {
+        return .Some(response.with_header("access-control-allow-headers", value))
+    }
+    .Some(move response)
+}
+
+priv fn api_not_found(req: http.WireRequest, rx: [u8], path: str) -> http.Response {
+    let method = if req.head.method == http.Method.Head { "GET" } else { http.method_name(req.head.method) }
+    let query = http.query_text(rx, req.head)
+    let target = if query.is_empty() { path.clone() } else { "$path?$query" }
+    api_error(404, "", "Route:$method:$target not found")
+}
