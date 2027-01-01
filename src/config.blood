@@ -27,7 +27,7 @@ pub fn Config.default() -> Config {
     }
 }
 
-@derive(std.Json, Eq)
+@derive(std.Json, Eq, Copy)
 @std.Json(rename_all: "camelCase")
 pub struct General {
     hide_to_tray_on_close: bool
@@ -67,7 +67,7 @@ pub fn Appearance.default() -> Appearance {
     }
 }
 
-@derive(std.Json, Eq)
+@derive(std.Json, Eq, Copy)
 @std.Json(rename_all: "camelCase")
 pub struct Playback {
     continue_where_you_left_off: bool
@@ -161,7 +161,7 @@ pub fn SavedState.default() -> SavedState {
     }
 }
 
-@derive(std.Json, Eq)
+@derive(std.Json, Eq, Copy)
 @std.Json(rename_all: "camelCase")
 pub struct LastFm {
     scrobble_percent: u8
@@ -173,7 +173,7 @@ pub fn LastFm.default() -> LastFm {
     }
 }
 
-@derive(std.Json, Eq)
+@derive(std.Json, Eq, Copy)
 @std.Json(rename_all: "camelCase")
 pub struct Developer {
     enable_dev_tools: bool
@@ -185,7 +185,7 @@ pub fn Developer.default() -> Developer {
     }
 }
 
-@derive(std.Json, Eq, Show)
+@derive(std.Json, Eq, Show, Copy)
 pub struct Bounds { x: f64, y: f64, width: f64, height: f64 }
 
 
@@ -279,7 +279,8 @@ pub fn config_with_key(config: Config, key: str, value: std.json.Value) -> Confi
                 let out = std.json.object()
                 if node is .Object { keys: fields, values: old } {
                     for j in 0..fields.len() {
-                        out.push(fields[j], if fields[j] == field { value.clone() } else { old[j].clone() })
+                        if fields[j] == field { out.push(fields[j], value) }
+                        else { out.push(fields[j], old[j]) }
                     }
                 }
                 doc.push(name, out.finish())

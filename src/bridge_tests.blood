@@ -52,3 +52,21 @@ test "CSS reads are bounded and survive file replacement" {
         assert oversized.is_none()
     }
 }
+
+test "CSS watcher sees an atomic replacement" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("lyra-css-watch")?
+        defer dir.close_quiet()
+        let path = dir.join("custom.css")?
+        std.sys.Fs.write_atomic(path, std.bytes.of_str("body { color: red; }"))?
+        let watcher = watch.Watch.open(watch.Config.new())?
+        defer watcher.close()
+        assert watch_css(mut watcher, path)
+        std.sys.Fs.write_atomic(path, std.bytes.of_str("body { color: blue; }"))?
+        let deadline = std.sys.Clock.now() + 5000000000
+        let changed = false
+        while !changed && std.sys.Clock.now() < deadline { changed = css_changed(mut watcher, path, 500)? }
+        assert changed
+        assert read_css(path)? == "body { color: blue; }"
+    }
+}

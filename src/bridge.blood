@@ -251,3 +251,77 @@ pub fn parse_remote_event(name: str, args: std.json.Value) -> Option<RemoteEvent
 pub fn read_css(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     std.sys.Fs.read_regular_bounded(path, 1048576)?.to_str()?
 }
+
+/// Watch the parent directory so an editor can save by renaming a replacement file.
+pub fn watch_css(mut watcher: watch.Watch, path: str) -> bool needs { std.os.Libc, std.sys.Fs } {
+    let parent = std.path.parent(path) ?? "."
+    watcher.attach(if parent.is_empty() { "." } else { parent }).is_some()
+}
+
+pub fn css_changed(mut watcher: watch.Watch, path: str, wait_ms: u64) -> bool needs { std.os.Libc, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let batch: Vec<watch.Event> = []
+    let overflow: Vec<watch.Overflow> = []
+    let _ = watcher.next_batch(mut batch, wait_ms)?
+    if watcher.take_overflow(mut overflow) > 0 { return true }
+    let wanted = std.path.normalize(path)
+    for event in batch { if std.path.normalize(event.path) == wanted { return true } }
+    false
+}
+
+pub fn top_frame_rules(signing_in: bool) -> str {
+    let out = "https://music.youtube.com/\nhttps://accounts.youtube.com/\nhttps://consent.youtube.com/\n"
+    if signing_in { out.push("https://*.youtube.com/\n") }
+    else {
+        for host in ["youtube.com", "www.youtube.com"] {
+            for path in ["premium", "musicpremium", "signin", "signin_prompt"] { out.push("https://$host/$path\n") }
+        }
+    }
+    for domain in GOOGLE_DOMAINS.split(" ") {
+        if signing_in { out.push("https://*.$domain/\n") }
+        else { out.push("https://accounts.$domain/\nhttps://myaccount.$domain/\n") }
+    }
+    out
+}
+
+priv fn css_worker(move input: (std.sync.Receiver<Option<str>>, std.sync.Sink<str>)) needs { HostWake, std.os.Libc, std.sys.Fs, std.sys.Clock } {
+    let (paths, signals) = move input
+    defer std.sync.Receiver.release(move paths)
+    defer std.sync.Sink.release(move signals)
+    let next = paths.recv() ?? { return }
+    while !paths.is_closed() {
+        if next is .Some(path) {
+            let opened = try watch.Watch.open(watch.Config.new())
+            if (move opened) is .Ok(owned) {
+                let watcher = move owned
+                defer watcher.close()
+                if watch_css(mut watcher, path) {
+                    while !paths.is_closed() && paths.len() == 0 {
+                        // Kernel wait for file events, bounded only to observe path changes or shutdown.
+                        if (css_changed(mut watcher, path, 250) ?? { break }) {
+                            let _ = signals.try_send(path.clone())
+                            HostWake.wake()
+                        }
+                    }
+                }
+            }
+        }
+        next = paths.recv() ?? { return }
+        while paths.try_recv().ok() is .Some(latest) { next = move latest }
+    }
+}
+
+pub fn start_css_worker(paths: std.sync.Channel<Option<str>>, changes: std.sync.Channel<str>) -> Option<std.sys.Thread<()>> needs { std.sys.Threads, HostWake, std.os.Libc, std.sys.Fs, std.sys.Clock } {
+    paths.with_receiver() { rx =>
+        let args = (rx.share(), changes.sink())
+        match std.sys.Thread.spawn(move args, { move input => css_worker(move input) }) {
+            .Ok(thread) => .Some(move thread),
+            .Err(error) => {
+                let std.sys.Thread.SpawnError { arg, .. } = move error
+                let (read, write) = move arg
+                std.sync.Receiver.release(move read)
+                std.sync.Sink.release(move write)
+                .None
+            },
+        }
+    }
+}
