@@ -87,6 +87,20 @@ fn allowed_navigation(url: &Url) -> bool {
     }
 }
 
+/// Whether the main page left YouTube Music. Google adds its own pages to a sign-in, such as
+/// a check of the recovery phone, and the sign-in is lost when one of them is interrupted.
+fn left_app(signing_in: bool, url: &Url) -> bool {
+    let google = || {
+        https_host(url).is_some_and(|host| {
+            GOOGLE_DOMAINS
+                .split_ascii_whitespace()
+                .chain(["youtube.com"])
+                .any(|domain| host.strip_suffix(domain).is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('.')))
+        })
+    };
+    !allowed_navigation(url) && !(signing_in && google())
+}
+
 /// Pages and the iframes inside them, such as the captcha of the Google sign-in.
 fn allowed_frame(url: &Url) -> bool {
     allowed_navigation(url) || allowed_external(url) || matches!(url.as_str(), "about:blank" | "about:srcdoc")
@@ -150,6 +164,7 @@ pub fn create_window(app: &AppHandle) -> Result<WebviewWindow> {
     let popup_app = app.clone();
     let premium_redirected = AtomicBool::new(false);
     let recovered_redirect = AtomicBool::new(false);
+    let signing_in = AtomicBool::new(false);
     let mut builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
         .title("Lyra")
         .decorations(true)
@@ -174,9 +189,14 @@ pub fn create_window(app: &AppHandle) -> Result<WebviewWindow> {
             let state = window.state::<AppState>();
             let url = page.url();
             match page.event() {
-                PageLoadEvent::Started if !allowed_navigation(url) => {
+                PageLoadEvent::Started if left_app(signing_in.load(Ordering::Relaxed), url) => {
                     status(&state, "error: blocked YouTube Music navigation");
-                    log::warn!("YouTube Music: left the allowed pages, going back");
+                    // Without the query, which can hold sign-in tokens.
+                    log::warn!(
+                        "YouTube Music: left the allowed pages at {:?}{:?}, going back",
+                        url.host_str().unwrap_or_default(),
+                        url.path()
+                    );
                     open_external(window.app_handle(), url);
                     if !recovered_redirect.swap(true, Ordering::Relaxed)
                         && let Ok(home) = Url::parse(HOME)
@@ -184,8 +204,14 @@ pub fn create_window(app: &AppHandle) -> Result<WebviewWindow> {
                         log_result(window.navigate(home), "return to YouTube Music");
                     }
                 }
-                PageLoadEvent::Started => status(&state, "loading"),
+                PageLoadEvent::Started => {
+                    if https_host(url).is_some_and(|host| host.starts_with("accounts.")) {
+                        signing_in.store(true, Ordering::Relaxed);
+                    }
+                    status(&state, "loading");
+                }
                 PageLoadEvent::Finished if is_music(url) => {
+                    signing_in.store(false, Ordering::Relaxed);
                     premium_redirected.store(false, Ordering::Relaxed);
                     recovered_redirect.store(false, Ordering::Relaxed);
                     queue_url(&state, url.clone());
@@ -630,6 +656,18 @@ mod tests {
         config.state = Default::default();
         config.state.last_url = "https://evil.test/".into();
         assert_eq!(last_page(&config), None);
+    }
+
+    #[test]
+    fn a_sign_in_may_pass_through_other_google_pages() {
+        for url in ["https://gds.google.com/web/recoveryoptions", "https://www.google.co.id/accounts/SetSID", "https://www.youtube.com/"] {
+            let url = Url::parse(url).unwrap();
+            assert!(!left_app(true, &url), "{url}");
+            assert!(left_app(false, &url), "{url}");
+        }
+        for url in ["https://evil.test/", "https://google.com.evil.test/", "https://notgoogle.com/", "http://www.google.com/"] {
+            assert!(left_app(true, &Url::parse(url).unwrap()), "{url}");
+        }
     }
 
     #[test]
