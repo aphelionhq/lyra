@@ -55,7 +55,7 @@
 | **Listening** | Blocks ads, continues where you left off, softer volume steps |
 | **Control** | Media keys, global shortcuts, tray menu, miniplayer, command line |
 | **Look** | Zoom, your own CSS, always visible volume slider |
-| **Connections** | Discord presence, Last.fm scrobbling, song notifications |
+| **Connections** | Discord presence, Last.fm scrobbling (with your own API key), song notifications |
 | **Companion API** | Compatible with ytmdesktop v1 for Stream Deck, phones and scripts |
 
 <div align="center">
