@@ -1,0 +1,53 @@
+namespace lyra
+
+priv layer FakeCoreHost(out: std.sync.Channel<str>, events: std.sync.Channel<str>): CoreHost {
+    fn call(op: str, label: str, payload: str) -> i32 {
+        let _ = out.try_send("$op\t$label\t$payload")
+        0
+    }
+    fn query(name: str, label: str) -> str {
+        if name == "url" && label == "main" { return HOME }
+        ""
+    }
+    fn pump(_timeout: u32) -> str { events.try_recv().ok() ?? "quit\t\t\n" }
+}
+
+priv fn app_message(label: str, url: str, command: str, payload: str) -> str {
+    "message\t$label\t$url\n{\"id\":1,\"command\":${std.json.encode(command)},\"payload\":$payload}"
+}
+
+test "fake host runs the loop with origin and label enforcement" {
+    let out = std.sync.Channel.new<str>(32)
+    let events = std.sync.Channel.new<str>(8)
+    defer std.sync.Channel.close_drain(move events) { move _item => () }
+    defer std.sync.Channel.close_drain(move out) { move _item => () }
+    let _ = events.try_send(app_message("main", "https://music.youtube.com.evil.test/", "ytm_event", "{\"name\":\"updateVideoProgress\",\"args\":[99]}"))
+    let _ = events.try_send(app_message("main", HOME, "config_get", "{}"))
+    let _ = events.try_send(app_message("settings", "lyra://app/settings.html", "ytm_event", "{\"name\":\"updateVideoProgress\",\"args\":[22]}"))
+    let _ = events.try_send(app_message("main", HOME, "ytm_event", "{\"name\":\"updateVideoProgress\",\"args\":[7]}"))
+    let _ = events.try_send(app_message("main", HOME, "open_window", "{\"name\":\"settings\"}"))
+    let app = App.new(ConfigStore { path: "unused", current: Config.default() })
+    provide { std.sys.Host, FakeCoreHost(out, events) } { run_app(mut app) }
+    assert app.player.video_progress == 7.0 && app.done
+    let saw_main_denied = false
+    let saw_settings_denied = false
+    let saw_emit = false
+    let saw_open = false
+    while out.try_recv().ok() is .Some(line) {
+        saw_main_denied = saw_main_denied || (line.starts_with("eval\tmain\t") && line.contains("command not allowed"))
+        saw_settings_denied = saw_settings_denied || (line.starts_with("eval\tsettings\t") && line.contains("command not allowed"))
+        saw_emit = saw_emit || (line.starts_with("eval\tminiplayer\t") && line.contains("__lyraHost?.emit"))
+        saw_open = saw_open || line.starts_with("open\tsettings\t")
+        assert !line.contains("evil.test")
+    }
+    assert saw_main_denied && saw_settings_denied && saw_emit && saw_open
+}
+
+test "private windows require the matching local page" {
+    assert command_allowed("settings", "lyra://app/settings.html#appearance", "config_set")
+    assert command_allowed("miniplayer", "lyra://app/miniplayer.html", "player_get")
+    assert !command_allowed("miniplayer", "lyra://app/settings.html", "player_get")
+    assert !command_allowed("main", "https://accounts.google.com/", "open_window")
+    assert !command_allowed("main", "https://user@music.youtube.com/", "open_window")
+    assert !command_allowed("unknown", "lyra://app/settings.html", "config_get")
+}

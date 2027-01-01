@@ -1,0 +1,308 @@
+/// Lyra 0.1.0 settings schema. The main thread owns the store.
+namespace lyra
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct Config {
+    general: General
+    appearance: Appearance
+    playback: Playback
+    integrations: Integrations
+    shortcuts: Shortcuts
+    state: SavedState
+    lastfm: LastFm
+    developer: Developer
+}
+
+pub fn Config.default() -> Config {
+    Config {
+        general: General.default(),
+        appearance: Appearance.default(),
+        playback: Playback.default(),
+        integrations: Integrations.default(),
+        shortcuts: Shortcuts.default(),
+        state: SavedState.default(),
+        lastfm: LastFm.default(),
+        developer: Developer.default(),
+    }
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct General {
+    hide_to_tray_on_close: bool
+    show_notification_on_song_change: bool
+    start_on_boot: bool
+    start_minimized: bool
+}
+
+pub fn General.default() -> General {
+    General {
+        hide_to_tray_on_close: false,
+        show_notification_on_song_change: false,
+        start_on_boot: false,
+        start_minimized: false,
+    }
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct Appearance {
+    always_show_volume_slider: bool
+    @std.Json(rename: "customCSSEnabled")
+    custom_css_enabled: bool
+    @std.Json(rename: "customCSSPath")
+    custom_css_path: Option<str>
+    zoom: u16
+    tray_icon_style: u8
+}
+
+pub fn Appearance.default() -> Appearance {
+    Appearance {
+        always_show_volume_slider: false,
+        custom_css_enabled: false,
+        custom_css_path: .None,
+        zoom: 100,
+        tray_icon_style: 0,
+    }
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct Playback {
+    continue_where_you_left_off: bool
+    continue_where_you_left_off_paused: bool
+    progress_in_taskbar: bool
+    ratio_volume: bool
+    block_ads: bool
+}
+
+pub fn Playback.default() -> Playback {
+    Playback {
+        continue_where_you_left_off: true,
+        continue_where_you_left_off_paused: true,
+        progress_in_taskbar: false,
+        ratio_volume: false,
+        block_ads: true,
+    }
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct Integrations {
+    companion_server_enabled: bool
+    companion_server_auth_tokens: Vec<CompanionToken>
+    @std.Json(rename: "companionServerCORSWildcardEnabled")
+    companion_server_cors_wildcard_enabled: bool
+    discord_presence_enabled: bool
+    @std.Json(rename: "lastFMEnabled")
+    last_fm_enabled: bool
+}
+
+pub fn Integrations.default() -> Integrations {
+    Integrations {
+        companion_server_enabled: false,
+        companion_server_auth_tokens: [],
+        companion_server_cors_wildcard_enabled: true,
+        discord_presence_enabled: false,
+        last_fm_enabled: false,
+    }
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct Shortcuts {
+    play_pause: str
+    next: str
+    previous: str
+    thumbs_up: str
+    thumbs_down: str
+    volume_up: str
+    volume_down: str
+    volume_mute: str
+    toggle_shuffle: str
+    toggle_repeat: str
+}
+
+pub fn Shortcuts.default() -> Shortcuts {
+    Shortcuts {
+        play_pause: "",
+        next: "",
+        previous: "",
+        thumbs_up: "",
+        thumbs_down: "",
+        volume_up: "",
+        volume_down: "",
+        volume_mute: "",
+        toggle_shuffle: "",
+        toggle_repeat: "",
+    }
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct SavedState {
+    last_url: str
+    last_playlist_id: str
+    last_video_id: str
+    window_bounds: Option<Bounds>
+    window_maximized: bool
+    miniplayer_window_bounds: Option<Bounds>
+}
+
+pub fn SavedState.default() -> SavedState {
+    SavedState {
+        last_url: "https://music.youtube.com/",
+        last_playlist_id: "",
+        last_video_id: "",
+        window_bounds: .None,
+        window_maximized: false,
+        miniplayer_window_bounds: .None,
+    }
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct LastFm {
+    scrobble_percent: u8
+}
+
+pub fn LastFm.default() -> LastFm {
+    LastFm {
+        scrobble_percent: 50,
+    }
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct Developer {
+    enable_dev_tools: bool
+}
+
+pub fn Developer.default() -> Developer {
+    Developer {
+        enable_dev_tools: false,
+    }
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Bounds { x: f64, y: f64, width: f64, height: f64 }
+
+
+pub struct ConfigError { message: str }
+
+pub fn config_dir() -> str needs { std.sys.Env } fails { ConfigError } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let base = if std.os.macos() && !home.is_empty() { std.path.join(home, "Library/Application Support") }
+        else if std.os.windows() { std.sys.Env.var("APPDATA") ?? "" }
+        else { std.sys.Env.var("XDG_CONFIG_HOME") ?? (if home.is_empty() { "" } else { std.path.join(home, ".config") }) }
+    if base.is_empty() { fail ConfigError { message: "settings folder unavailable" } }
+    std.path.join(base, "dev.aphelion.lyra")
+}
+
+// Fill only absent fields. An explicit null or wrong type must still fail schema validation.
+priv fn with_defaults(input: std.json.Value, defaults: std.json.Value) -> std.json.Value {
+    if input.is_object() {
+        if defaults is .Object { keys: names, values: fallbacks } {
+            let out = std.json.object()
+            for i in 0..names.len() {
+                let name = names[i]
+                let value = if input.get_view(name) is .Some(found) {
+                    with_defaults(found, fallbacks[i])
+                } else { fallbacks[i].clone() }
+                out.push(name, value)
+            }
+            return out.finish()
+        }
+    }
+    input.clone()
+}
+
+pub fn config_decode(text: str) -> Config fails { std.json.Bad } {
+    let value = std.json.Value.parse(text)?
+    let defaults = std.json.Value.parse(std.json.encode(Config.default()))?
+    std.json.decode<Config>(with_defaults(value, defaults).encode())?
+}
+
+pub struct ConfigStore { path: str, current: Config }
+
+pub fn ConfigStore.load(path: str) -> ConfigStore needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { kind, path: failed_path } => {
+            if kind == .NotFound { return ConfigStore { path: path.clone(), current: Config.default() } }
+            fail std.sys.IoError { kind: kind, path: failed_path }
+        },
+    }
+    let decoded: Option<Config> = try { config_decode(std.text.from_utf8_slice(bytes)?)? }
+    let config = decoded ?? {
+        // Do not overwrite an earlier backup. The invalid original is left alone until a successful save.
+        let backup = "$path.invalid"
+        let unique = if (std.sys.Fs.exists(backup)?) { "$backup.${std.time.wall_ns()}" } else { backup }
+        std.sys.Fs.write_atomic(unique, bytes)?
+        Config.default()
+    }
+    ConfigStore { path: path.clone(), current: move config }
+}
+
+/// Returns true only after publication. Failed writes leave the in-memory config unchanged.
+pub fn ConfigStore.save(mut store: ConfigStore, next: Config) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if next == store.current { return false }
+    if (try std.path.parent(store.path)) is .Ok(dir) { std.sys.Fs.make_dir_all(dir)? }
+    let text = std.json.encode(next)
+    let pretty = std.json.format_pretty(text) ?? text.clone()
+    std.sys.Fs.write_atomic(store.path, std.bytes.of_str(pretty))?
+    store.current = next.clone()
+    true
+}
+
+pub fn config_with_key(config: Config, key: str, value: std.json.Value) -> Config fails { ConfigError } {
+    let dot = key.find(".") ?? { fail ConfigError { message: "key must be section.field" } }
+    let section = key[0..dot]
+    let field = key[dot + 1..key.len()]
+    if section == "state" || key == "integrations.companionServerAuthTokens" { fail ConfigError { message: "$key is not editable" } }
+    if key == "appearance.zoom" {
+        let n = value.as_u64() ?? 0
+        if n < 30 || n > 300 { fail ConfigError { message: "zoom must be between 30 and 300" } }
+    }
+    if key == "lastfm.scrobblePercent" {
+        let n = value.as_u64() ?? 0
+        if n < 50 || n > 95 { fail ConfigError { message: "scrobble percent must be between 50 and 95" } }
+    }
+    let tree = std.json.Value.parse(std.json.encode(config)) ?? .Null
+    let doc = std.json.object()
+    if tree is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let name = keys[i]
+            if name == section {
+                let node = values[i]
+                if !node.get_view(field).is_some() { fail ConfigError { message: "unknown key $key" } }
+                let out = std.json.object()
+                if node is .Object { keys: fields, values: old } {
+                    for j in 0..fields.len() {
+                        out.push(fields[j], if fields[j] == field { value.clone() } else { old[j].clone() })
+                    }
+                }
+                doc.push(name, out.finish())
+            } else { doc.push(name, values[i].clone()) }
+        }
+    }
+    if !tree.get_view(section).is_some() { fail ConfigError { message: "unknown key $key" } }
+    std.json.decode<Config>(doc.finish().encode()) ?? { fail ConfigError { message: "invalid value for $key" } }
+}
+
+pub fn visible_config(config: Config) -> std.json.Value {
+    let tree = std.json.Value.parse(std.json.encode(config)) ?? .Null
+    let out = std.json.object()
+    if tree is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == "integrations" && values[i] is .Object { keys: fields, values: settings } {
+                let safe = std.json.object()
+                for j in 0..fields.len() {
+                    if fields[j] != "companionServerAuthTokens" { safe.push(fields[j], settings[j].clone()) }
+                }
+                out.push(keys[i], safe.finish())
+            } else { out.push(keys[i], values[i].clone()) }
+        }
+    }
+    out.finish()
+}

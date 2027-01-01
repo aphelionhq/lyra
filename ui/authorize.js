@@ -1,6 +1,6 @@
 'use strict';
 
-const { invoke } = window.__TAURI__.core;
+const { invoke } = window.__lyraHost;
 const id = new URLSearchParams(window.location.search).get('id');
 const deny = document.getElementById('deny');
 const allow = document.getElementById('allow');

@@ -1,8 +1,8 @@
 'use strict';
 
 const get = id => document.getElementById(id);
-const { invoke } = window.__TAURI__.core;
-const { listen } = window.__TAURI__.event;
+const { invoke } = window.__lyraHost;
+const { listen } = window.__lyraHost;
 const fields = new Map();
 let config = {};
 let memory = {};

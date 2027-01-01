@@ -1,0 +1,42 @@
+namespace lyra
+
+test "editable settings publish once and survive reopening" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("lyra-config")?
+        defer dir.close_quiet()
+
+        let path = dir.join("config.json")?
+        let store = ConfigStore.load(path)?
+        let next = config_with_key(store.current, "appearance.customCSSEnabled", .Bool { value: true })?
+        assert store.save(next)?
+        assert !store.save(next)?
+        assert ConfigStore.load(path)?.current.appearance.custom_css_enabled
+    }
+}
+
+test "settings refuse unknown protected and incorrectly typed keys" {
+    let config = Config.default()
+    for (key, text) in [("general.nope", "true"), ("general", "{}"), ("state.lastUrl", "\"https://example.test\""), ("integrations.companionServerAuthTokens", "[]"), ("appearance.zoom", "5"), ("general.startOnBoot", "\"yes\"")] {
+        let value = std.json.Value.parse(text)?
+        assert (try config_with_key(config, key, value)).is_err()
+    }
+    assert config == Config.default()
+}
+
+test "unreadable config bytes are preserved in a backup" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("lyra-invalid")?
+        defer dir.close_quiet()
+
+        let path = dir.join("config.json")?
+        std.sys.Fs.write(path, std.bytes.of_str("{broken"))?
+        assert ConfigStore.load(path)?.current == Config.default()
+        assert std.sys.Fs.read_text("$path.invalid")? == "{broken"
+    }
+}
+
+test "partial legacy config keeps explicit keys and fills defaults" {
+    let config = config_decode("{\"general\": {\"startOnBoot\":true}}")?
+    assert config.general.start_on_boot && config.playback.continue_where_you_left_off
+    assert field(visible_config(config), "integrations").get_view("companionServerAuthTokens").is_none()
+}

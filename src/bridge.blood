@@ -1,0 +1,253 @@
+namespace lyra
+
+pub const HOME: str = "https://music.youtube.com/"
+pub const LOGIN: str = "https://accounts.google.com/ServiceLogin?ltmpl=music&service=youtube&continue=https%3A%2F%2Fwww.youtube.com%2Fsignin%3Faction_handle_signin%3Dtrue%26app%3Ddesktop%26next%3Dhttps%253A%252F%252Fmusic.youtube.com%252F"
+priv const GOOGLE_DOMAINS: str = "google.com google.ad google.ae google.com.af google.com.ag google.al google.am google.co.ao google.com.ar google.as google.at google.com.au google.az google.ba google.com.bd google.be google.bf google.bg google.com.bh google.bi google.bj google.com.bn google.com.bo google.com.br google.bs google.bt google.co.bw google.by google.com.bz google.ca google.cd google.cf google.cg google.ch google.ci google.co.ck google.cl google.cm google.cn google.com.co google.co.cr google.com.cu google.cv google.com.cy google.cz google.de google.dj google.dk google.dm google.com.do google.dz google.com.ec google.ee google.com.eg google.es google.com.et google.fi google.com.fj google.fm google.fr google.ga google.ge google.gg google.com.gh google.com.gi google.gl google.gm google.gr google.com.gt google.gy google.com.hk google.hn google.hr google.ht google.hu google.co.id google.ie google.co.il google.im google.co.in google.iq google.is google.it google.je google.com.jm google.jo google.co.jp google.co.ke google.com.kh google.ki google.kg google.co.kr google.com.kw google.kz google.la google.com.lb google.li google.lk google.co.ls google.lt google.lu google.lv google.com.ly google.co.ma google.md google.me google.mg google.mk google.ml google.com.mm google.mn google.com.mt google.mu google.mv google.mw google.com.mx google.com.my google.co.mz google.com.na google.com.ng google.com.ni google.ne google.nl google.no google.com.np google.nr google.nu google.co.nz google.com.om google.com.pa google.com.pe google.com.pg google.com.ph google.com.pk google.pl google.pn google.com.pr google.ps google.pt google.com.py google.com.qa google.ro google.ru google.rw google.com.sa google.com.sb google.sc google.se google.com.sg google.sh google.si google.sk google.com.sl google.sn google.so google.sm google.sr google.st google.com.sv google.td google.tg google.co.th google.com.tj google.tl google.tm google.tn google.to google.com.tr google.tt google.com.tw google.co.tz google.com.ua google.co.ug google.co.uk google.com.uy google.co.uz google.com.vc google.co.ve google.co.vi google.com.vn google.vu google.ws google.rs google.co.za google.co.zm google.co.zw google.cat"
+
+priv fn https_host(url: std.url.Url) -> bool {
+    url.scheme == "https" && url.port.is_none() && url.userinfo.is_empty() && !url.host.is_empty()
+}
+
+pub fn is_music(input: str) -> bool {
+    let url = std.url.parse(input) ?? { return false }
+    https_host(url) && url.host == "music.youtube.com"
+}
+
+priv fn domain_match(host: str, domain: str) -> bool { host == domain || host.ends_with(".$domain") }
+
+pub fn is_premium(input: str) -> bool {
+    let url = std.url.parse(input) ?? { return false }
+    https_host(url) && (url.host == "youtube.com" || url.host == "www.youtube.com") && (url.path == "/premium" || url.path == "/musicpremium")
+}
+
+pub fn allowed_navigation(input: str) -> bool {
+    let url = std.url.parse(input) ?? { return false }
+    if !https_host(url) { return false }
+    match url.host {
+        "music.youtube.com" | "consent.youtube.com" | "accounts.youtube.com" => true,
+        "youtube.com" | "www.youtube.com" => is_premium(input) || url.path == "/signin" || url.path == "/signin_prompt",
+        _ => {
+            let parts = url.host.split(".")
+            if parts.len() < 2 || (parts[0] != "accounts" && parts[0] != "myaccount") { return false }
+            let at = parts[0].len() + 1
+            let domain = url.host[at..url.host.len()]
+            GOOGLE_DOMAINS.split(" ").contains(domain)
+        },
+    }
+}
+
+pub fn left_app(signing_in: bool, input: str) -> bool {
+    if allowed_navigation(input) { return false }
+    if !signing_in { return true }
+    let url = std.url.parse(input) ?? { return true }
+    if !https_host(url) { return true }
+    if domain_match(url.host, "youtube.com") { return false }
+    for domain in GOOGLE_DOMAINS.split(" ") { if domain_match(url.host, domain) { return false } }
+    true
+}
+
+pub fn allowed_external(input: str) -> bool {
+    let url = std.url.parse(input) ?? { return false }
+    if !https_host(url) { return false }
+    for domain in ["google.com", "youtube.com", "googleusercontent.com", "ggpht.com"] { if domain_match(url.host, domain) { return true } }
+    false
+}
+
+pub fn allowed_frame(input: str) -> bool {
+    allowed_navigation(input) || allowed_external(input) || input == "about:blank" || input == "about:srcdoc"
+}
+
+pub fn frame_rules() -> str {
+    let out = "about:blank\nabout:srcdoc\nhttps://*.youtube.com/\nhttps://*.googleusercontent.com/\nhttps://*.ggpht.com/\n"
+    for domain in GOOGLE_DOMAINS.split(" ") { out.push("https://*.$domain/\n") }
+    out
+}
+
+pub fn last_page(config: Config) -> Option<str> {
+    let saved = config.state
+    if saved.last_video_id.is_empty() {
+        if is_music(saved.last_url) { return .Some(saved.last_url.clone()) }
+        return .None
+    }
+    let url = "https://music.youtube.com/watch?v="
+    std.url.encode_form(mut url, saved.last_video_id)
+    if !saved.last_playlist_id.is_empty() {
+        url.push("&list=")
+        std.url.encode_form(mut url, saved.last_playlist_id)
+    }
+    .Some(move url)
+}
+
+pub struct BridgeError { message: str }
+
+priv fn index(v: std.json.Value, message: str) -> std.json.Value fails { BridgeError } {
+    let .Some(n) = player_u32(v) else { fail BridgeError { message: message.clone() } }
+    std.json.Value.from_u64(n.to_u64())
+}
+
+priv fn target(v: std.json.Value) -> std.json.Value fails { BridgeError } {
+    if !v.is_object() { fail BridgeError { message: "expected a watch target" } }
+    let out = std.json.object()
+    let present = false
+    for name in ["videoId", "playlistId"] {
+        let value = field(v, name)
+        if !value.is_null() && (value.as_str() ?? "!") != "" {
+            let .Some(id) = player_id(value) else { fail BridgeError { message: "invalid video or playlist ID" } }
+            present = true
+            out.push(name, json_str(id))
+        }
+    }
+    if !present { fail BridgeError { message: "video or playlist ID required" } }
+    let value = field(v, "index")
+    if !value.is_null() { out.push("index", index(value, "invalid queue index")?) }
+    out.finish()
+}
+
+pub fn json_property(key: str, value: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    out.push(key, value)
+    out.finish()
+}
+
+pub fn command_args(command: str, value: std.json.Value) -> Vec<std.json.Value> fails { BridgeError } {
+    let name = command.clone()
+    let arg: std.json.Value = match command {
+        "playPause" | "play" | "pause" | "next" | "previous" | "toggleLike" | "toggleDislike" | "volumeUp" | "volumeDown" | "mute" | "unmute" | "toggleMute" | "cycleRepeatMode" | "shuffle" => .Null,
+        "setVolume" => {
+            let .Some(n) = value.as_f64() else { fail BridgeError { message: "invalid volume" } }
+            std.json.Value.from_u64(std.num.clamp(n, 0.0, 100.0).to_u64())
+        },
+        "seekTo" => {
+            let .Some(n) = value.as_f64() else { fail BridgeError { message: "invalid playback position" } }
+            if n < 0.0 { fail BridgeError { message: "invalid playback position" } }
+            std.json.Value.from_f64(n)
+        },
+        "playQueueIndex" | "queueRemove" => index(value, "invalid queue index")?,
+        "queueMove" => {
+            let out = std.json.object()
+            out.push("fromIndex", index(field(value, "fromIndex"), "invalid source index")?)
+            out.push("toIndex", index(field(value, "toIndex"), "invalid destination index")?)
+            out.finish()
+        },
+        "repeatMode" => {
+            let s = value.as_str() ?? ""
+            let n = value.as_i64() ?? -1
+            if s == "NONE" || n == 0 { json_str("NONE") }
+            else if s == "ALL" || n == 1 { json_str("ALL") }
+            else if s == "ONE" || n == 2 { json_str("ONE") }
+            else { fail BridgeError { message: "invalid repeat mode" } }
+        },
+        "queueAdd" => {
+            let watch = target(value)?
+            if field(watch, "videoId").is_null() == field(watch, "playlistId").is_null() || field(watch, "index").is_null() {
+                fail BridgeError { message: "expected a single queue target and an index" }
+            }
+            watch
+        },
+        "changeVideo" => { name = "navigate"; json_property("watchEndpoint", target(value)?) },
+        "navigate" => {
+            if value.get_view("watchEndpoint") is .Some(watch) { json_property("watchEndpoint", target(watch)?) }
+            else if value.get_view("browseEndpoint") is .Some(browse) {
+                let .Some(id) = player_id(field(browse, "browseId")) else { fail BridgeError { message: "invalid browse ID" } }
+                json_property("browseEndpoint", json_property("browseId", json_str(id)))
+            } else { fail BridgeError { message: "unsupported navigation endpoint" } }
+        },
+        _ => fail BridgeError { message: "unknown player command" },
+    }
+    [json_str(name), move arg]
+}
+
+pub enum RemoteEvent {
+    Page { url: str, ready: bool, refresh: bool },
+    HookError,
+    ScriptError,
+    Progress { seconds: f64 },
+    Track { state: i32 },
+    Details { video: VideoDetails, playlist: Option<str>, full: bool },
+    Store { queue: Option<Queue>, like: std.json.Value, volume: Option<u32>, muted: bool, ad: bool },
+    NewPlayback,
+    PlaylistCreated { playlist: Playlist },
+    PlaylistDeleted { id: str },
+    Playlists { id: str, playlists: Option<Vec<Playlist>> },
+}
+
+priv fn parse_playlist(value: std.json.Value) -> Option<Playlist> {
+    let .Some(id) = player_id(field(value, "id")) else { return .None }
+    let .Some(title) = player_text(field(value, "title"), 4096) else { return .None }
+    .Some(Playlist { id: move id, title: move title })
+}
+
+priv fn valid_like(like: std.json.Value) -> bool { like.is_null() || player_text(like, 32).is_some() }
+
+pub fn parse_remote_event(name: str, args: std.json.Value) -> Option<RemoteEvent> {
+    if !args.is_array() || args.len() > 5 { return .None }
+    let count = if name == "updateVideoDetails" || name == "updateFromStore" { 5 } else if name == "playlists" { 2 } else { 1 }
+    if name != "error" && args.len() != count { return .None }
+    let a = element(args, 0)
+    match name {
+        "document" | "ready" | "navigation" => {
+            let .Some(url) = player_text(a, 8192) else { return .None }
+            if !is_music(url) { return .None }
+            .Some(.Page { url: move url, ready: name == "ready", refresh: name != "navigation" })
+        },
+        "error" => match (a.as_str() ?? "") { "hook" => .Some(.HookError), "script" => .Some(.ScriptError), _ => .None },
+        "updateVideoProgress" => {
+            let .Some(seconds) = a.as_f64() else { return .None }
+            if seconds < 0.0 || seconds > 4294967295.0 { return .None }
+            .Some(.Progress { seconds: seconds })
+        },
+        "updateVideoState" => {
+            let .Some(n) = a.as_i64() else { return .None }
+            .Some(.Track { state: match n { 1 => PLAYING, 2 => PAUSED, 3 => BUFFERING, _ => UNKNOWN } })
+        },
+        "updateVideoDetails" => {
+            let pl = element(args, 1)
+            let album = element(args, 2)
+            let like = element(args, 3)
+            let playlist = player_id(pl)
+            if (!pl.is_null() && playlist.is_none()) || (!album.is_null() && !album.is_object()) || !valid_like(like) { return .None }
+            let .Some(video) = player_details(a, album, like) else { return .None }
+            let .Some(full) = element(args, 4).as_bool() else { return .None }
+            .Some(.Details { video: move video, playlist: move playlist, full: full })
+        },
+        "updateFromStore" => {
+            let like = element(args, 1)
+            let vol = element(args, 2)
+            let mute = element(args, 3)
+            let ad = element(args, 4)
+            if (!a.is_null() && !a.is_object()) || !valid_like(like) || (!mute.is_null() && !mute.is_bool()) || (!ad.is_null() && !ad.is_bool()) { return .None }
+            let volume: Option<u32> = if vol.is_null() { .None } else {
+                let .Some(n) = vol.as_f64() else { return .None }
+                if n < 0.0 || n > 100.0 { return .None }
+                .Some((n + 0.5).to_u32())
+            }
+            .Some(.Store { queue: player_queue(a), like: move like, volume: volume, muted: mute.as_bool() ?? false, ad: ad.as_bool() ?? false })
+        },
+        "playerSignal" => if (a.as_str() ?? "") == "NEW_PLAYBACK" { .Some(.NewPlayback) } else { .None },
+        "playlistCreated" => {
+            let .Some(playlist) = parse_playlist(a) else { return .None }
+            .Some(.PlaylistCreated { playlist: move playlist })
+        },
+        "playlistDeleted" => {
+            let .Some(id) = player_id(a) else { return .None }
+            .Some(.PlaylistDeleted { id: move id })
+        },
+        "playlists" => {
+            let .Some(id) = player_id(a) else { return .None }
+            if id.len() != 32 { return .None }
+            let value = element(args, 1)
+            if value.is_null() { return .Some(.Playlists { id: move id, playlists: .None }) }
+            if !value.is_array() || value.len() > 2048 { return .None }
+            let out: Vec<Playlist> = []
+            if value is .List { items } {
+                for i in 0..items.len() { if parse_playlist(items[i]) is .Some(item) { out.push(move item) } }
+            }
+            .Some(.Playlists { id: move id, playlists: .Some(move out) })
+        },
+        _ => .None,
+    }
+}
+
+pub fn read_css(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_regular_bounded(path, 1048576)?.to_str()?
+}
