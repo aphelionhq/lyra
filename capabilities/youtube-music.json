@@ -1,8 +1,0 @@
-{
-  "identifier": "youtube-music",
-  "description": "All the remote page may do: report player events, and open the settings or miniplayer window.",
-  "local": false,
-  "remote": { "urls": ["https://music.youtube.com/*"] },
-  "windows": ["main"],
-  "permissions": ["allow-ytm-event", "allow-open-window"]
-}

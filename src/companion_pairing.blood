@@ -1,0 +1,118 @@
+namespace lyra
+
+priv struct PairingCode { code: str, app_id: str, app_name: str, app_version: str, until: u64, window: u64 }
+
+priv fn authorization_disabled() -> http.Response { api_error(403, "AUTHORIZATION_DISABLED", "Authorization requests are disabled") }
+priv fn authorization_denied() -> http.Response { api_error(403, "AUTHORIZATION_DENIED", "Authorization request denied") }
+
+priv fn numeric_identifier(s: str) -> bool { digits(s) && (s.len() == 1 || s.byte(0) != '0') }
+
+priv fn identifiers(s: str, pre: bool) -> bool {
+    for part in s.split(".") {
+        if part.is_empty() { return false }
+        for i in 0..part.len() {
+            let b = part.byte(i)
+            if !ascii_id_byte(b) || b == '_' { return false }
+        }
+        if pre && digits(part) && !numeric_identifier(part) { return false }
+    }
+    true
+}
+
+priv fn version_valid(s: str) -> bool {
+    let core = s.clone()
+    if (try s.find("+")) is .Ok(i) {
+        if !identifiers(s[i + 1..s.len()], false) { return false }
+        core = s[0..i].clone()
+    }
+    if (try core.find("-")) is .Ok(i) {
+        if !identifiers(core[i + 1..core.len()], true) { return false }
+        core = core[0..i].clone()
+    }
+    let parts = core.split(".")
+    if parts.len() != 3 { return false }
+    for part in parts { if !numeric_identifier(part) { return false } }
+    true
+}
+
+priv fn pairing_field(body: std.json.Value, key: str) -> str fails { http.Answered } {
+    if !body.is_object() { fail http.Answered { answer: schema_error("body must be object") } }
+    let field = body.get_view(key) ?? fail http.Answered { answer: schema_error("body must have required property '$key'") }
+    let text = coercible_string(field) ?? fail http.Answered { answer: schema_error("body/$key must be string") }
+    let valid = match key {
+        "appId" => {
+            if text.len() < 2 || text.len() > 32 { false } else {
+                let ok = true
+                for i in 0..text.len() {
+                    let b = text.byte(i)
+                    if !ascii_id_byte(b) || (b >= 'A' && b <= 'Z') { ok = false }
+                }
+                ok
+            }
+        },
+        "appName" => {
+            let units: u64 = 0
+            let i: u64 = 0
+            while i < text.len() {
+                let b = text.byte(i)
+                if b < 128 || b >= 192 { units += if b >= 240 { 2 } else { 1 } }
+                i += 1
+            }
+            units >= 2 && units <= 48
+        },
+        "appVersion" => version_valid(text),
+        _ => text.len() == 4 && digits(text),
+    }
+    if !valid {
+        let pattern = match key {
+            "appId" => r"^[a-z0-9_\-]{2,32}$",
+            "appName" => r"^[\w\W]{2,48}$",
+            "appVersion" => r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\+([0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?$",
+            _ => "^[0-9]{4}$",
+        }
+        fail http.Answered { answer: schema_error("body/$key must match pattern \"$pattern\"") }
+    }
+    text
+}
+
+priv fn issue_code(mut codes: Vec<PairingCode>, value: std.json.Value, now: u64, window: u64) -> http.Response needs { std.sys.Random } {
+    let body = single(value)
+    let app_id = pairing_field(body, "appId") catch { http.Answered { answer } => return answer.clone() }
+    let app_name = pairing_field(body, "appName") catch { http.Answered { answer } => return answer.clone() }
+    let app_version = pairing_field(body, "appVersion") catch { http.Answered { answer } => return answer.clone() }
+    if window <= now { return authorization_disabled() }
+    let i: u64 = 0
+    while i < codes.len() {
+        if codes[i].until <= now || codes[i].window != window { let _ = codes.swap_remove(i) ?? return internal_error() }
+        else { i += 1 }
+    }
+    let bytes = std.sys.Random.bytes(4) ?? return internal_error()
+    let seed = (bytes[0].to_u64() + 256 * bytes[1].to_u64() + 65536 * bytes[2].to_u64() + 16777216 * bytes[3].to_u64()) % 6561
+    for offset in 0..6561 {
+        let n = (seed + offset) % 6561
+        let code = "${n / 729}${n / 81 % 9}${n / 9 % 9}${n % 9}"
+        let exists = false
+        for item in codes { if item.code == code { exists = true } }
+        if !exists {
+            let response = api_json(200, "{\"code\":\"$code\"}")
+            codes.push(PairingCode { code: move code, app_id: move app_id, app_name: move app_name, app_version: move app_version, until: now + 60_000_000_000, window })
+            return response
+        }
+    }
+    api_error(504, "AUTHORIZATION_TIME_OUT", "Authorization timed out")
+}
+
+priv fn take_code(mut codes: Vec<PairingCode>, value: std.json.Value, now: u64, window: u64, active: u64) -> Result<PairingCode, http.Response> {
+    let body = single(value)
+    let app_id = pairing_field(body, "appId") catch { http.Answered { answer } => return .Err(answer.clone()) }
+    let code = pairing_field(body, "code") catch { http.Answered { answer } => return .Err(answer.clone()) }
+    if active >= 5 { return .Err(api_error(503, "AUTHORIZATION_TOO_MANY", "Too many authorization requests currently active")) }
+    if window <= now { return .Err(authorization_disabled()) }
+    for i in 0..codes.len() {
+        let item = codes[i]
+        if item.code == code && item.app_id == app_id && item.window == window && item.until > now {
+            return .Ok(codes.swap_remove(i) ?? return .Err(internal_error()))
+        }
+    }
+    .Err(api_error(400, "AUTHORIZATION_INVALID", "Authorization invalid"))
+}

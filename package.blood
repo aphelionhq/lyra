@@ -1,0 +1,40 @@
+Package {
+    name: "lyra"
+    version: "0.2.0"
+    toolchain: "0.0.30"
+    src: "src"
+    entry: "lyra.main"
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "crypto.awslc", source: .Blood, caps: [.Random], allow_ffi: true }
+        Dep { name: "tls.awslc", source: .Blood, caps: [.Fs, .Random], allow_ffi: true }
+        Dep { name: "semver", source: .Blood }
+    ]
+    grants: [
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["tls.awslc", "tls"], source: .Blood, caps: [.Fs] }
+    ]
+    ffi: Ffi {
+        symbols: ["lyra_host_*", "lyra_discord_pipe_*", "DNSServiceRegister", "DNSServiceRefDeallocate"]
+        common: Link { include_dirs: ["native"], c_sources: ["native/discord_pipe.c"] }
+        macos: Link {
+            c_sources: ["native/host_mac.m"]
+            c_flags: ["-fobjc-arc"]
+            frameworks: ["AppKit", "WebKit", "Carbon", "Security", "ServiceManagement", "UserNotifications"]
+        }
+        linux: Link {
+            c_sources: ["native/host_linux.c"]
+            c_flags: ["-I/usr/include/gtk-3.0", "-I/usr/include/glib-2.0", "-I/usr/include/pango-1.0", "-I/usr/include/harfbuzz", "-I/usr/include/cairo", "-I/usr/include/gdk-pixbuf-2.0", "-I/usr/include/atk-1.0", "-I/usr/include/webkitgtk-4.1", "-I/usr/include/libsoup-3.0", "-I/usr/include/libayatana-appindicator3-0.1", "-I/usr/include/libsecret-1", "-I/usr/lib/x86_64-linux-gnu/glib-2.0/include", "-I/usr/lib/aarch64-linux-gnu/glib-2.0/include"]
+            libs: ["webkit2gtk-4.1", "javascriptcoregtk-4.1", "gtk-3", "gdk-3", "gdk_pixbuf-2.0", "gio-2.0", "gobject-2.0", "glib-2.0", "soup-3.0", "ayatana-appindicator3", "secret-1", "X11", "m"]
+        }
+        windows: Link {
+            c_sources: ["native/host_win.cpp"]
+            // MSVC STL 14.52 requires Clang 22. Drop the override when the runner upgrades.
+            c_flags: ["-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH", "-D_CRT_SECURE_NO_WARNINGS"]
+            include_dirs: ["native/webview2/include"]
+            lib_dirs: ["native/webview2/lib"]
+            libs: ["WebView2LoaderStatic", "advapi32", "comdlg32", "gdi32", "ole32", "oleaut32", "shell32", "shlwapi", "shcore", "user32", "version"]
+        }
+    }
+}

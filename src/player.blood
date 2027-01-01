@@ -1,0 +1,139 @@
+/// Map untrusted YouTube Music controller data to the companion API shapes.
+namespace lyra
+
+pub fn field(v: std.json.Value, key: str) -> std.json.Value { v.get(key) ?? .Null }
+pub fn element(v: std.json.Value, i: u64) -> std.json.Value { v.at(i) ?? .Null }
+pub fn json_str(v: str) -> std.json.Value { .Str { value: v.clone() } }
+
+pub fn player_text(v: std.json.Value, max: u64) -> Option<str> {
+    let .Some(s) = v.as_str() else { return .None }
+    if s.len() > max || s.contains("\0") { return .None }
+    .Some(move s)
+}
+
+pub fn id_chars(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !((b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 45) { return false }
+    }
+    true
+}
+
+pub fn player_id(v: std.json.Value) -> Option<str> {
+    let .Some(s) = player_text(v, 256) else { return .None }
+    if s.is_empty() || !id_chars(s) { return .None }
+    .Some(move s)
+}
+
+pub fn player_u32(v: std.json.Value) -> Option<u32> {
+    let .Some(n) = v.as_u64() else { return .None }
+    if n > 4294967295 { return .None }
+    .Some(n.to_u32())
+}
+
+priv fn like_status(v: std.json.Value) -> i32 {
+    match (v.as_str() ?? "") { "LIKE" => 2, "DISLIKE" => 0, "INDIFFERENT" => 1, _ => UNKNOWN }
+}
+
+priv fn thumbnails(v: std.json.Value) -> Vec<Thumbnail> {
+    let result: Vec<Thumbnail> = []
+    let input = field(field(v, "thumbnail"), "thumbnails")
+    if input is .List { items } {
+        for i in 0..std.num.min(items.len(), 32) {
+            let thumb = items[i]
+            if player_text(field(thumb, "url"), 262144) is .Some(url) {
+                if url.starts_with("https://") || url.starts_with("data:image/jpeg;base64,") || url.starts_with("data:image/png;base64,") || url.starts_with("data:image/webp;base64,") {
+                    result.push(Thumbnail { url: move url, width: player_u32(field(thumb, "width")) ?? 0, height: player_u32(field(thumb, "height")) ?? 0 })
+                }
+            }
+        }
+    }
+    result
+}
+
+priv fn runs(v: std.json.Value) -> str {
+    let out = ""
+    if field(v, "runs") is .List { items } {
+        for i in 0..std.num.min(items.len(), 64) { out.push(player_text(field(items[i], "text"), 4096) ?? "") }
+    }
+    out
+}
+
+priv fn queue_renderer(v: std.json.Value, move counterparts: Option<Vec<QueueItem>>) -> Option<QueueItem> {
+    let .Some(id) = player_id(field(v, "videoId")) else { return .None }
+    .Some(QueueItem {
+        thumbnails: thumbnails(v), title: runs(field(v, "title")), author: runs(field(v, "shortBylineText")),
+        duration: runs(field(v, "lengthText")), selected: field(v, "selected").as_bool() ?? false, video_id: move id,
+        counterparts: move counterparts,
+    })
+}
+
+priv fn queue_item(v: std.json.Value) -> Option<QueueItem> {
+    let panel = field(v, "playlistPanelVideoRenderer")
+    if panel.is_object() { return queue_renderer(panel, .None) }
+    let wrap = field(v, "playlistPanelVideoWrapperRenderer")
+    let others: Option<Vec<QueueItem>> = if field(wrap, "counterpart") is .List { items } {
+        let out: Vec<QueueItem> = []
+        for i in 0..std.num.min(items.len(), 32) {
+            if queue_renderer(field(field(items[i], "counterpartRenderer"), "playlistPanelVideoRenderer"), .None) is .Some(item) { out.push(move item) }
+        }
+        .Some(move out)
+    } else { .None }
+    queue_renderer(field(field(wrap, "primaryRenderer"), "playlistPanelVideoRenderer"), move others)
+}
+
+priv fn queue_items(v: std.json.Value) -> Vec<Option<QueueItem>> {
+    let out: Vec<Option<QueueItem>> = []
+    if v is .List { items } {
+        for i in 0..std.num.min(items.len(), 2048) { out.push(queue_item(items[i])) }
+    }
+    out
+}
+
+pub fn player_queue(v: std.json.Value) -> Option<Queue> {
+    if !v.is_object() { return .None }
+    let items = queue_items(field(v, "items"))
+    let selected: i32 = -1
+    for i in 0..items.len() {
+        if items[i] is .Some(item) && item.selected { selected = i.to_i32(); break }
+    }
+    .Some(Queue {
+        autoplay: field(v, "autoplay").as_bool() ?? false, items: move items, automix_items: queue_items(field(v, "automixItems")),
+        is_generating: field(v, "isGenerating").as_bool() ?? false, is_infinite: field(v, "isInfinite").as_bool() ?? false,
+        repeat_mode: match (field(v, "repeatMode").as_str() ?? "") { "NONE" => 0, "ALL" => 1, "ONE" => 2, _ => UNKNOWN },
+        selected_item_index: selected, shuffle_enabled: field(v, "shuffleEnabled").as_bool() ?? false,
+    })
+}
+
+pub fn player_details(v: std.json.Value, album: std.json.Value, like: std.json.Value) -> Option<VideoDetails> {
+    let .Some(id) = player_id(field(v, "videoId")) else { return .None }
+    let length = field(v, "lengthSeconds")
+    let duration = if length.as_str() is .Some(s) { std.num.parse_u64(s) ?? 0 } else { length.as_u64() ?? 0 }
+    .Some(VideoDetails {
+        author: player_text(field(v, "author"), 4096) ?? "", channel_id: player_text(field(v, "channelId"), 4096) ?? "",
+        title: player_text(field(v, "title"), 4096) ?? "", album: player_text(field(album, "text"), 4096), album_id: player_id(field(album, "id")),
+        like_status: like_status(like), thumbnails: thumbnails(v), duration_seconds: if duration <= 4294967295 { duration.to_u32() } else { 0 },
+        id: move id, is_live: field(v, "isLive").as_bool() ?? false,
+        video_type: match (field(v, "musicVideoType").as_str() ?? "") {
+            "MUSIC_VIDEO_TYPE_ATV" => 0, "MUSIC_VIDEO_TYPE_OMV" | "MUSIC_VIDEO_TYPE_UGC" => 1,
+            "MUSIC_VIDEO_TYPE_PRIVATELY_OWNED_TRACK" => 2, "MUSIC_VIDEO_TYPE_PODCAST_EPISODE" => 3, _ => UNKNOWN,
+        },
+    })
+}
+
+pub fn player_apply_store(mut p: PlayerState, move queue: Option<Queue>, like: std.json.Value, volume: Option<u32>, muted: bool, ad: bool) -> bool {
+    let status = if like.is_null() { 1 } else { like_status(like) }
+    let level = volume ?? p.volume
+    let changed = if p.video_details is .Some(details) { details.like_status != status } else { false }
+    if p.queue == queue && !changed && p.volume == level && p.muted == muted && p.ad_playing == ad { return false }
+    if changed && p.video_details is .Some(details) {
+        let video = details.clone()
+        video.like_status = status
+        p.video_details = .Some(move video)
+    }
+    p.queue = move queue
+    p.volume = level
+    p.muted = muted
+    p.ad_playing = ad
+    true
+}

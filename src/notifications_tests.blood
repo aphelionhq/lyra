@@ -1,0 +1,33 @@
+namespace lyra
+
+fn integration_test_song(duration: u32) -> PlayerState {
+    let state = PlayerState.empty()
+    state.track_state = PLAYING
+    state.has_full_metadata = true
+    state.video_details = .Some(VideoDetails {
+        id: "track", title: "Title", author: "Artist", duration_seconds: duration, channel_id: "",
+        album: .None, album_id: .None, like_status: -1, thumbnails: [], is_live: false, video_type: -1,
+    })
+    state
+}
+
+test "notifications require a new complete playing song with no ad" {
+    let n = Notifications.new(true, false, "", "")
+    let state = integration_test_song(60)
+    state.has_full_metadata = false
+    assert n.player_changed(state).is_none()
+    state.has_full_metadata = true
+    let resume = Notifications.new(true, true, "https://music.youtube.com/watch?v=track", "different")
+    assert resume.player_changed(state).is_none()
+    state.ad_playing = true
+    assert n.player_changed(state).is_none()
+    state.ad_playing = false
+    state.track_state = PAUSED
+    assert n.player_changed(state).is_none()
+    state.track_state = PLAYING
+    assert n.player_changed(state) == .Some("Title\nArtist")
+    assert n.player_changed(state).is_none()
+    let toggle = Notifications.new(false, false, "", "")
+    toggle.configure(true, state)
+    assert toggle.player_changed(state).is_none()
+}

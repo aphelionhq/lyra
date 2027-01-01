@@ -1,0 +1,75 @@
+namespace lyra
+
+test "Last.fm signature orders fields and appends synthetic fixture" {
+    let params = std.url.QueryParams.new()
+    params.set("token", "test-token")
+    params.set("method", "auth.getSession")
+    params.set("api_key", "test-key")
+    assert lastfm_signature(params, "test-secret") == "e41d3e6ad9435493c2d9fdd15598a30e"
+}
+
+test "Last.fm counts play time, excluding pauses, ads and seeks" {
+    let song = integration_test_song(60)
+    let tracker = LastFmPlayback.empty()
+    assert tracker.update(song, 0, 1000)
+    song.video_progress = 59.0
+    let time = LASTFM_SECOND
+    assert lastfm_due(tracker, song, 50) == .Some(30 * time)
+    song.track_state = PAUSED
+    assert !tracker.update(song, 10 * time, 1010)
+    assert lastfm_due(tracker, song, 50).is_none()
+    song.track_state = PLAYING
+    assert !tracker.update(song, 50 * time, 1050)
+    assert lastfm_due(tracker, song, 50) == .Some(70 * time)
+    assert lastfm_due(tracker, song, 75) == .Some(85 * time)
+    song.ad_playing = true
+    assert lastfm_due(tracker, song, 50).is_none()
+    song.ad_playing = false
+    tracker.scrobbled = true
+    assert lastfm_due(tracker, song, 50).is_none()
+}
+
+test "Last.fm requires thirty seconds duration and caps the threshold at four minutes" {
+    let tracker = LastFmPlayback.empty()
+    assert !tracker.update(integration_test_song(29), 0, 1)
+    assert tracker.update(integration_test_song(30), 0, 1)
+    assert lastfm_due(tracker, integration_test_song(600), 95) == .Some(240 * LASTFM_SECOND)
+}
+
+test "Last.fm signs and submits a form to a loopback server" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, tls.awslc.Sys, tls.awslc.Live, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
+        let ports = std.sync.Channel.new<u16>(1)
+        defer std.sync.Channel.release(move ports)
+        scope {
+            let server = fork {
+                defer ports.close()
+                let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+                defer std.sys.Net.close_quiet(move listener)
+                ports.send(std.sys.Net.local_port(listener)?)
+                let conn = std.sys.Net.accept(listener)?
+                defer std.sys.Net.close_quiet(move conn)
+                let bytes = std.bytes.Bytes.new()
+                let req = integration_fake_request(conn, mut bytes)?
+                let start = req.body.off.to_u64()
+                let body = std.text.from_utf8_slice(bytes.view_of()[start..start + req.body.len.to_u64()]) ?? ""
+                let form = std.url.QueryParams.parse(body) ?? std.url.QueryParams.new()
+                if req.head.method != .Post || form.get("method") != .Some("auth.getSession") || form.get("format") != .Some("json")
+                    || form.get("api_sig") != .Some("e41d3e6ad9435493c2d9fdd15598a30e") { fail std.sys.io(.Invalid, "unexpected Last.fm form") }
+                integration_fake_reply(conn, "200 OK", "{\"session\":{\"key\":\"fixture\"}}")?
+            }
+            let port = ports.recv() ?? 0
+            let params = std.url.QueryParams.new()
+            params.set("token", "test-token")
+            let credentials = LastFmCredentials { key: "test-key", secret: "test-secret" }
+            let response: Option<http.ClientResponse> = try {
+                let req = lastfm_request("http://127.0.0.1:$port/2.0/", "auth.getSession", mut params, credentials, "")?
+                http.Client.execute(req)?
+            }
+            std.tasks.Task.join(move server)?
+            let .Some(r) = response else { assert false
+                return }
+            let data = lastfm_body(r, lastfm_code(r))?
+            assert std.json.Cursor.new(data).field("session")?.str_or("key", "")? == "fixture"
+        }
+    }
+}

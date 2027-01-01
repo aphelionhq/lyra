@@ -1,0 +1,107 @@
+namespace lyra
+
+priv const IPC_TAG: std.sys.Token = std.sys.Token { raw: 1 }
+
+pub shareable extern service CompanionBonjour {
+    @target(os: "macos")
+    fn register(mut handle: u64, flags: u32, index: u32, name: u64, kind: std.ffi.CStr, domain: std.ffi.CStr, host: u64, port: u16, length: u16, txt: u64, callback: u64, context: u64) -> i32 = "DNSServiceRegister"
+    @target(os: "macos")
+    fn free(handle: u64) = "DNSServiceRefDeallocate"
+}
+
+// Test the target directly: the compiler then drops the macOS calls on other systems. std.os.macos() does not do that.
+priv fn bonjour_start(port: u16) -> u64 needs { CompanionBonjour } {
+    if !(std.os.target() is .MacOs) { return 0 }
+    let handle: u64 = 0
+    if CompanionBonjour.register(mut handle, 0, 0, 0, c"_ytmdesktop._tcp", c"local", 0, std.os.htons(port), 0, 0, 0, 0) == 0 { handle } else { 0 }
+}
+
+priv fn bonjour_stop(handle: u64) needs { CompanionBonjour } {
+    if !(std.os.target() is .MacOs) { return }
+    if handle == 0 { return }
+    CompanionBonjour.free(handle)
+}
+
+pub fn companion_ipc_path() -> str needs { std.sys.Env } {
+    for name in ["XDG_RUNTIME_DIR", "TMPDIR", "TMP", "TEMP"] {
+        let dir = std.sys.Env.var(name) ?? ""
+        if !dir.is_empty() { return std.path.join(dir, "ytmdesktop-ipc") }
+    }
+    "/tmp/ytmdesktop-ipc"
+}
+
+priv fn ipc_identity(path: str) -> Option<(u64, u64)> needs { std.os.Libc } {
+    let info = std.os.lstat(path) ?? return .None
+    if std.sys.stat_mode(info) & 0xf000 != 0xc000 { return .None }
+    .Some((std.sys.stat_dev(info), std.sys.stat_ino(info)))
+}
+
+priv fn ipc_unlink(path: str, identity: Option<(u64, u64)>) needs { std.os.Libc } {
+    if identity.is_some() && ipc_identity(path) == identity { let _ = std.os.Libc.unlink(path) ?? -1 }
+}
+
+priv fn ipc_bind(mut poll: std.sys.Poller, path: str) -> std.os.Fd needs { std.os.Libc, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    if ipc_identity(path) is .Some(identity) {
+        let probe = try std.os.unix_connect_nonblocking(path)
+        match move probe {
+            .Ok(fd) => { let _ = std.sys.Net.close(move fd) ?? () },
+            .Err(e) => if e.code == 61 || e.code == 111 { ipc_unlink(path, .Some(identity)) },
+        }
+    }
+    let fd = std.os.unix_listen(path, 64) catch { std.os.Errno { code } => fail std.sys.io_of(code, path) }
+    let identity = ipc_identity(path)
+    let result = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        std.sys.Poll.register_fd(mut poll, fd.borrow(), IPC_TAG, std.sys.Interest.of(.Readable))?
+    }
+    if move result is .Err(error) {
+        let _ = std.sys.Net.close(move fd) ?? ()
+        ipc_unlink(path, identity)
+        fail move error
+    }
+    move fd
+}
+
+priv struct IpcClient { last: Option<PlayerState> = .None, alive: bool = true, heartbeat: u64 }
+
+priv fn ipc_read(mut conn: CompanionConn, player: PlayerState, now: u64) -> bool {
+    let .Some(previous) = conn.ipc.clone() else { return false }
+    let state = previous.clone()
+    if conn.rx.len() > 256 { return false }
+    while conn.rx.len() >= 4 {
+        let bytes = conn.rx.view_of()
+        if bytes[0..4] == b"\x03\x00\x00\x00" {
+            state.alive = true
+            conn.tx.push_u32_le(4)
+            conn.rx.consume(4)
+        } else if bytes[0..4] == b"\x01\x00\x00\x00" && state.last.is_none() {
+            if bytes.len() < 8 { break }
+            if bytes[4..8] != b"\x02\x00\x00\x00" { return false }
+            if bytes.len() < 10 { break }
+            if bytes[8..10] != b"v1" { return false }
+            conn.rx.consume(10)
+            ipc_state(mut conn.tx, player)
+            state.last = .Some(player.clone())
+        } else { return false }
+    }
+    if state.heartbeat <= now {
+        if !state.alive { return false }
+        state.alive = false
+        state.heartbeat = now + 30 * SECOND
+    }
+    if state.last is .Some(old) && old != player {
+        ipc_state(mut conn.tx, player)
+        state.last = .Some(player.clone())
+    }
+    conn.ipc = .Some(move state)
+    conn.tx.len() <= MAX_COMPANION_BODY
+}
+
+priv fn ipc_state(mut tx: std.bytes.Bytes, player: PlayerState) {
+    let json = companion_state(player)
+    tx.push_u32_le(2)
+    tx.push_u32_le(12)
+    tx.push_u32_le(json.len().to_u32())
+    tx.push_str("state-update")
+    tx.push_str(json)
+}

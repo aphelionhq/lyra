@@ -6,7 +6,7 @@
   let lastError = -Infinity;
   const api = () => controller?.playerApi;
   const state = () => store?.getState();
-  const invoke = (command, payload) => window.__TAURI_INTERNALS__.invoke(command, payload);
+  const invoke = (command, payload) => window.__lyraHost.invoke(command, payload);
   const send = (name, ...args) => {
     try { invoke("ytm_event", { name, args }).catch(() => {}); } catch {}
   };

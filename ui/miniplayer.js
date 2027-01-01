@@ -1,7 +1,7 @@
 'use strict';
 
-const { invoke } = window.__TAURI__.core;
-const { listen } = window.__TAURI__.event;
+const { invoke } = window.__lyraHost;
+const { listen } = window.__lyraHost;
 const get = id => document.getElementById(id);
 const motion = matchMedia('(prefers-reduced-motion: no-preference) and (min-width: 13.01rem)');
 const buttons = [...document.querySelectorAll('[data-command]')];
@@ -178,7 +178,8 @@ for (const [slider, action] of [[seek, 'seekTo'], [volume, 'setVolume']]) {
     command(action, Number(slider.value));
   });
 }
-get('close').addEventListener('click', () => act(() => window.__TAURI__.window.getCurrentWindow().close()));
+get('drag').addEventListener('mousedown', event => { if (event.button === 0) act(() => invoke('drag_window')); });
+get('close').addEventListener('click', () => act(() => invoke('close_window')));
 act(async () => {
   let received = false;
   await listen('player', event => { received = true; render(event.payload); });

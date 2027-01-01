@@ -10,6 +10,6 @@ if [[ "$branch" =~ ^(develop|master|HEAD)$ ]] \
   exit 0
 fi
 echo "✖ Branch '$branch' does not match LRA-<number>/<type>-<description>" >&2
-echo "  types: ${types//|/, }    example: LRA-001/feat-rust-player" >&2
+echo "  types: ${types//|/, }    example: LRA-008/feat-blood-rewrite" >&2
 echo "  create one with: scripts/new-branch.sh feat-<description>" >&2
 exit 1
