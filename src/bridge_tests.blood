@@ -52,3 +52,17 @@ test "CSS reads are bounded and survive file replacement" {
         assert oversized.is_none()
     }
 }
+
+test "CSS metadata detects an atomic same-size replacement" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("lyra-css-watch")?
+        defer dir.close_quiet()
+        let path = dir.join("custom.css")?
+        std.sys.Fs.write_atomic(path, std.bytes.of_str("body { color: gray; }"))?
+        let before = css_stamp(path)
+        assert before.is_some()
+        std.sys.Fs.write_atomic(path, std.bytes.of_str("body { color: blue; }"))?
+        assert css_stamp(path) != before
+        assert read_css(path)? == "body { color: blue; }"
+    }
+}

@@ -36,6 +36,12 @@ priv layer NativeCoreHost: CoreHost needs { Host } {
     }
 }
 
+priv enum IntegrationAction {
+    Authenticate,
+    SignOut,
+    Update { id: u64, sender: str, open: bool },
+}
+
 pub struct App {
     config: ConfigStore
     player: PlayerState
@@ -51,6 +57,10 @@ pub struct App {
     main_bounds_end: u64
     mini_bounds_end: u64
     progress: str
+    lastfm_available: bool
+    new_playback: bool
+    integration_action: Option<IntegrationAction>
+    update_sender: Option<str>
 }
 
 pub fn App.new(move config: ConfigStore) -> App {
@@ -60,6 +70,7 @@ pub fn App.new(move config: ConfigStore) -> App {
             shortcuts_failed: [], last_fm_signed_in: false, last_fm_status: .None, ytm_status: "loading",
         },
         signing_in: false, premium_redirected: false, recovered: false, done: false, pending_link: .None,
+        lastfm_available: false, new_playback: false, integration_action: .None, update_sender: .None,
         link_end: 0, pending_url: .None, url_end: 0, main_bounds_end: 0, mini_bounds_end: 0, progress: "",
     }
 }
@@ -121,6 +132,10 @@ priv fn save_config(mut app: App, next: Config) needs { std.sys.Fs, std.sys.Stdi
     let _ = app.config.save(next) catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Lyra: could not save settings"); false } }
 }
 
+priv fn css_path(config: Config) -> Option<str> {
+    if config.appearance.custom_css_enabled { config.appearance.custom_css_path.clone() } else { .None }
+}
+
 priv fn options(config: Config) -> std.json.Value needs { std.sys.Fs } {
     let appearance = config.appearance
     let css: Option<str> = if appearance.custom_css_enabled && appearance.custom_css_path is .Some(path) { try read_css(path) } else { .None }
@@ -177,8 +192,8 @@ priv fn handle_remote(mut app: App, move event: RemoteEvent, sender: str, now: u
             app.player.has_full_metadata = full
         },
         .Store { queue, like, volume, muted, ad } => { let _ = player_apply_store(mut app.player, move queue, like, volume, muted, ad) },
-        // Integration insertion point in run_app forwards validated one-off events as well as snapshots.
-        .NewPlayback | .PlaylistCreated { .. } | .PlaylistDeleted { .. } | .Playlists { .. } => {},
+        .NewPlayback => { app.new_playback = true },
+        .PlaylistCreated { .. } | .PlaylistDeleted { .. } | .Playlists { .. } => {},
     }
 }
 
@@ -220,7 +235,7 @@ priv fn do_command(mut app: App, label: str, sender: str, command: str, args: st
             let os = if std.os.macos() { "macos" } else if std.os.windows() { "windows" } else { "linux" }
             let out = std.json.object()
             out.push("version", json_str(VERSION)); out.push("os", json_str(os)); out.push("webview", json_str(CoreHost.query("webview", "")))
-            out.push("lastFmAvailable", .Bool { value: false })
+            out.push("lastFmAvailable", .Bool { value: app.lastfm_available })
             return out.finish()
         },
         "restart" => {
@@ -248,6 +263,21 @@ priv fn page_message(mut app: App, label: str, sender: str, body: str, now: u64)
     if !command_allowed(label, sender, command) { reply(label, sender, id, false, json_str("command not allowed")); return }
     let args = field(req, "payload")
     if !args.is_object() { reply(label, sender, id, false, json_str("invalid arguments")); return }
+    if command == "check_update" {
+        if app.update_sender.is_some() {
+            reply(label, sender, id, false, json_str("update check already running"))
+            return
+        }
+        let open = field(args, "open").as_bool() ?? false
+        app.update_sender = .Some(sender.clone())
+        app.integration_action = .Some(.Update { id: id, sender: sender.clone(), open: open })
+        return
+    }
+    if command == "lastfm_authenticate" || command == "lastfm_sign_out" {
+        app.integration_action = .Some(if command == "lastfm_authenticate" { .Authenticate } else { .SignOut })
+        reply(label, sender, id, true, .Null)
+        return
+    }
     let value = do_command(mut app, label, sender, command, args, now) catch {
         BridgeError { message } => { reply(label, sender, id, false, json_str(message)); return },
     }
@@ -278,6 +308,16 @@ priv fn close_window(mut app: App, label: str) needs { CoreHost, std.sys.Fs, std
     }
 }
 
+priv fn sign_in(mut app: App) needs { CoreHost } {
+    app.signing_in = true
+    desktop_call("main_frames", "main", top_frame_rules(true))
+    desktop_call("navigate", "main", LOGIN)
+}
+
+priv fn desktop_error(result: Result<(), BridgeError>) needs { std.sys.Stdio } {
+    if result.is_err() { std.sys.Stdio.eprintln("Lyra: desktop action failed") }
+}
+
 priv fn menu(mut app: App, action: str) needs { CoreHost, std.sys.Fs, std.sys.Stdio } {
     match action {
         "tray" => show_main(),
@@ -286,11 +326,11 @@ priv fn menu(mut app: App, action: str) needs { CoreHost, std.sys.Fs, std.sys.St
             if CoreHost.query("bounds", "miniplayer").is_empty() && flags.contains("visible") && !flags.contains("minimized") { desktop_call("hide", "main") }
             else { show_main() }
         },
-        "settings" | "miniplayer" => { let _ = try open_desktop(app.config.current, action) },
+        "settings" | "miniplayer" => { desktop_error(try open_desktop(app.config.current, action)) },
         "quit" => quit(mut app),
         "back" | "forward" | "reload" => desktop_call(action, "main"),
-        "signIn" => desktop_call("navigate", "main", LOGIN),
-        "playPause" | "previous" | "next" | "toggleLike" | "toggleDislike" => { let _ = try execute_player(action, .Null) },
+        "signIn" => sign_in(mut app),
+        "playPause" | "previous" | "next" | "toggleLike" | "toggleDislike" => { desktop_error(try execute_player(action, .Null)) },
         _ => {},
     }
 }
@@ -298,22 +338,26 @@ priv fn menu(mut app: App, action: str) needs { CoreHost, std.sys.Fs, std.sys.St
 priv fn load_page(mut app: App, phase: str, url: str, now: u64) needs { CoreHost, std.sys.Fs } {
     if phase == "started" {
         if url.is_empty() { status(mut app, "loading"); return }
-        if left_app(app.signing_in, url) {
+        if left_app(app.signing_in, url) || (!app.signing_in && !allowed_frame(url)) {
             status(mut app, "error: blocked YouTube Music navigation")
             if allowed_external(url) { desktop_call("browser", "", url) }
             if !app.recovered { app.recovered = true; desktop_call("navigate", "main", HOME) }
         } else {
-            if (try std.url.parse(url)) is .Ok(page) && page.host.starts_with("accounts.") { app.signing_in = true }
+            if !app.signing_in && (try std.url.parse(url)) is .Ok(page) && page.host.starts_with("accounts.") {
+                app.signing_in = true
+                desktop_call("main_frames", "main", top_frame_rules(true))
+            }
             status(mut app, "loading")
         }
     } else if phase == "finished" {
         if is_music(url) {
+            if app.signing_in { desktop_call("main_frames", "main", top_frame_rules(false)) }
             app.signing_in = false; app.premium_redirected = false; app.recovered = false
             desktop_call("free", "main")
             queue_url(mut app, url, now)
             configure_player(app.config.current)
         } else if allowed_navigation(url) {
-            if is_premium(url) && !app.premium_redirected { app.premium_redirected = true; desktop_call("navigate", "main", LOGIN) }
+            if is_premium(url) && !app.premium_redirected { app.premium_redirected = true; sign_in(mut app) }
             else { status(mut app, "ready") }
         }
     } else if phase == "failed" { status(mut app, "error: YouTube Music failed to load") }
@@ -337,7 +381,7 @@ pub fn handle_host_event(mut app: App, event: str, now: u64) needs { CoreHost, s
         "load" => { if label == "main" { load_page(mut app, detail, body, now) } },
         "external" => { if label == "main" && allowed_external(body) { desktop_call("browser", "", body) } },
         "menu" => menu(mut app, label),
-        "shortcut" => { let _ = try execute_player(label, .Null) },
+        "shortcut" => { desktop_error(try execute_player(label, .Null)) },
         "close" => close_window(mut app, label),
         "moved" => {
             if label == "main" { app.main_bounds_end = now + 300000000 }
@@ -354,12 +398,11 @@ pub fn handle_host_event(mut app: App, event: str, now: u64) needs { CoreHost, s
         },
         "link" => queue_link(mut app, body, now),
         "launch" => {
-            queue_link(mut app, body, now)
             let action = ""
             for arg in body.lines() {
                 if arg.starts_with("--") { action = arg[2..arg.len()].clone(); break }
             }
-            if !action.is_empty() { menu(mut app, action) } else if app.pending_link.is_none() { show_main() }
+            if !action.is_empty() { menu(mut app, action) } else { show_main() }
         },
         _ => {},
     }
@@ -383,7 +426,7 @@ priv fn finish_due(mut app: App, now: u64) needs { CoreHost, std.sys.Fs, std.sys
         if now >= app.link_end { app.pending_link = .None; app.link_end = 0 }
         else if app.memory.ytm_status == "ready" && is_music(CoreHost.query("url", "main")) && app.pending_link is .Some(target) {
             show_main()
-            let _ = try execute_player("navigate", target)
+            desktop_error(try execute_player("navigate", target))
             app.pending_link = .None; app.link_end = 0
         }
     }
@@ -417,9 +460,10 @@ priv fn update_desktop(mut app: App, previous: Config, prior_player: PlayerState
     if progress != app.progress { desktop_call("progress", "main", progress); app.progress = move progress }
 }
 
-pub fn run_app(mut app: App) needs { CoreHost, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
-    // Integration hook: start workers here; send player/config snapshots on change below, and
-    // drain their result channel after each pump. Producers must call HostWake.wake() after send.
+priv fn run_events(mut app: App, discord: std.sync.Channel<DiscordInput>, discord_results: std.sync.Channel<bool>, lastfm: std.sync.Channel<LastFmInput>, fm_results: std.sync.Channel<LastFmOutput>, updates: std.sync.Channel<(u64, bool)>, update_results: std.sync.Channel<UpdateResult>, waker: Option<view std.sys.Waker>, css_paths: Option<view std.sync.Channel<Option<str>>> = .None, css_changes: Option<view std.sync.Channel<str>> = .None) needs { CoreHost, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let config = app.config.current.clone()
+    let notifications = Notifications.new(config.general.show_notification_on_song_change, config.playback.continue_where_you_left_off, config.state.last_url, config.state.last_video_id)
+    if css_paths is .Some(paths) { let _ = paths.try_send(css_path(app.config.current)) }
     while !app.done {
         let before = app.config.current.clone()
         let player = app.player.clone()
@@ -429,9 +473,138 @@ pub fn run_app(mut app: App) needs { CoreHost, std.sys.Fs, std.sys.Stdio, std.sy
         if !event.is_empty() { handle_host_event(mut app, event, now) }
         if !app.done {
             finish_due(mut app, now)
+            let path = css_path(app.config.current)
+            if path != css_path(before) && css_paths is .Some(paths) { let _ = paths.try_send(path.clone()) }
+            if css_changes is .Some(changes) {
+                let changed = false
+                while changes.try_recv().ok() is .Some(file) { changed = changed || path == .Some(move file) }
+                if changed { configure_player(app.config.current) }
+            }
+            let current = app.config.current
+            if before.integrations.discord_presence_enabled != current.integrations.discord_presence_enabled {
+                let _ = discord.try_send(.Configure(current.integrations.discord_presence_enabled))
+                if waker is .Some(wake) { wake.wake() }
+            }
+            if before.integrations.last_fm_enabled != current.integrations.last_fm_enabled || before.lastfm != current.lastfm {
+                let _ = lastfm.try_send(.Configure { enabled: current.integrations.last_fm_enabled, percent: current.lastfm.scrobble_percent })
+            }
+            if before.general.show_notification_on_song_change != current.general.show_notification_on_song_change {
+                notifications.configure(current.general.show_notification_on_song_change, app.player)
+            }
+            if app.new_playback { app.new_playback = false; let _ = lastfm.try_send(.NewPlayback) }
+            if app.player != player {
+                let _ = discord.try_send(.Player(app.player.clone()))
+                if waker is .Some(wake) { wake.wake() }
+                let _ = lastfm.try_send(.Player(app.player.clone()))
+                if notifications.player_changed(app.player) is .Some(text) { desktop_call("notify", "", text) }
+            }
+            if app.integration_action is .Some(action) {
+                match action {
+                    .Authenticate => { let _ = lastfm.try_send(.Authenticate) },
+                    .SignOut => { let _ = lastfm.try_send(.SignOut) },
+                    .Update { id, open, .. } => { let _ = updates.try_send((id, open)) },
+                }
+                app.integration_action = .None
+            }
+            while discord_results.try_recv() is .Ok(failed) { app.memory.discord_presence_connection_failed = failed }
+            while fm_results.try_recv() is .Ok(result) {
+                if result is .Status { signed_in, message } {
+                    app.memory.last_fm_signed_in = signed_in
+                    app.memory.last_fm_status = message.clone()
+                } else { let _ = lastfm.try_send(lastfm_host_result(result)) }
+            }
+            while update_results.try_recv() is .Ok(result) {
+                if app.update_sender is .Some(sender) {
+                    match result.info {
+                        .Ok(info) => {
+                            if result.browser is .Some(url) {
+                                if CoreHost.call("browser", "", url) != 0 {
+                                    reply("settings", sender, result.id, false, json_str("could not open release page"))
+                                } else { reply("settings", sender, result.id, true, as_value(info)) }
+                            } else { reply("settings", sender, result.id, true, as_value(info)) }
+                        },
+                        .Err(error) => reply("settings", sender, result.id, false, json_str(error.message)),
+                    }
+                }
+                app.update_sender = .None
+            }
             update_desktop(mut app, before, player, memory)
         }
     }
+}
+
+priv fn lastfm_host_result(result: LastFmOutput) -> LastFmInput needs { CoreHost } {
+    match result {
+        .ReadSession => {
+            // Query ABI reports an empty value for missing or inaccessible secrets.
+            let secret = CoreHost.query("secret", "lastfm")
+            .HostResult { ok: !secret.is_empty(), key: if secret.is_empty() { .None } else { .Some(move secret) } }
+        },
+        .WriteSession(key) => .HostResult { ok: CoreHost.call("secret", "lastfm", key.clone() ?? "") == 0, key: .None },
+        .Browser(url) => {
+            let safe = if (try std.url.parse(url)) is .Ok(page) {
+                page.scheme == "https" && page.host == "www.last.fm" && page.port.is_none() && page.userinfo.is_empty() && page.path == "/api/auth/"
+            } else { false }
+            .HostResult { ok: safe && CoreHost.call("browser", "", url) == 0, key: .None }
+        },
+        .Status { .. } => .HostResult { ok: false, key: .None },
+    }
+}
+
+pub fn run_app(mut app: App, css_paths: Option<view std.sync.Channel<Option<str>>> = .None, css_changes: Option<view std.sync.Channel<str>> = .None) needs { CoreHost, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Process, std.sys.Random, std.os.Libc, HostWake, DiscordPipe, std.tasks.Tasks, http.Client } {
+    let discord = std.sync.Channel.unbounded<DiscordInput>()
+    let discord_results = std.sync.Channel.unbounded<bool>()
+    let startup = std.sync.Channel.new<std.sys.Poller>(1)
+    let lastfm = std.sync.Channel.unbounded<LastFmInput>()
+    let fm_results = std.sync.Channel.unbounded<LastFmOutput>()
+    let updates = std.sync.Channel.new<(u64, bool)>(1)
+    let update_results = std.sync.Channel.unbounded<UpdateResult>()
+    defer discord.release()
+    defer discord_results.release()
+    defer std.sync.Channel.close_drain(move startup) { move leftover => std.sys.Poll.close(mut leftover) ?? () }
+    defer lastfm.release()
+    defer fm_results.release()
+    defer updates.release()
+    defer update_results.release()
+    let options = discord_options()
+    app.lastfm_available = lastfm_available()
+    let credentials = lastfm_credentials()
+    let _ = discord.try_send(.Options(move options))
+    let _ = discord.try_send(.Configure(app.config.current.integrations.discord_presence_enabled))
+    let _ = lastfm.try_send(.Credentials(move credentials))
+    let _ = lastfm.try_send(.Configure { enabled: app.config.current.integrations.last_fm_enabled, percent: app.config.current.lastfm.scrobble_percent })
+    let poller = try std.sys.Poll.open()
+    let wake = if (move poller) is .Ok(owned) {
+        let poll = move owned
+        let w = try poll.waker(std.sys.Token { raw: 2 })
+        match startup.try_send(move poll) {
+            .Ok(()) => (move w).ok(),
+            .Err(.Full { item }) | .Err(.Closed { item }) => {
+                let failed = move item
+                std.sys.Poll.close(mut failed) ?? ()
+                if (move w) is .Ok(handle) { std.sys.Waker.release(move handle) }
+                .None
+            },
+        }
+    } else { .None }
+    if wake.is_none() { startup.close(); app.memory.discord_presence_connection_failed = app.config.current.integrations.discord_presence_enabled }
+    scope {
+        let discord_task = fork { discord_run(discord, discord_results, startup) }
+        let fm_task = fork { lastfm_run(lastfm, fm_results) }
+        let update_task = fork {
+            while updates.recv() is .Ok((id, open)) { check_update(id, open, update_results) }
+        }
+        run_events(mut app, discord, discord_results, lastfm, fm_results, updates, update_results, if wake is .Some(w) { .Some(w) } else { .None }, css_paths, css_changes)
+        // Close before joining. Wake Discord's native poller even when Discord is disabled.
+        discord.close()
+        lastfm.close()
+        updates.close()
+        if wake is .Some(w) { w.wake() }
+        discord_task.join_ok()
+        fm_task.join_ok()
+        update_task.join_ok()
+    }
+    if (move wake) is .Some(w) { std.sys.Waker.release(move w) }
 }
 
 priv fn load_asset(root: str, file: str) -> str needs { std.sys.Fs } fails { BridgeError } {
@@ -462,6 +635,7 @@ priv fn open_main(mut app: App, root: str) needs { CoreHost, std.sys.Fs } fails 
     }
     script.push("start(${std.json.encode(pause)}, ${std.json.encode(config.playback.block_ads)});\n})();")
     if CoreHost.call("frames", "main", frame_rules()) != 0 || CoreHost.call("script", "main", script) != 0 { fail BridgeError { message: "could not register YouTube Music bridge" } }
+    desktop_call("main_frames", "main", top_frame_rules(false))
     let size = main_bounds(config.state.window_bounds, CoreHost.query("screens", ""))
     let start_min = config.general.start_minimized
     if CoreHost.call("open", "main", "url=$url\ntitle=Lyra\n$size\nmin_width=320\nmin_height=240\nresizable=1\ndecorations=1\nvisible=${flag(!start_min)}\nmaximized=${flag(config.state.window_maximized)}\ndevtools=${flag(config.developer.enable_dev_tools)}\n") != 0 { fail BridgeError { message: "could not open YouTube Music window" } }
@@ -474,18 +648,29 @@ priv fn open_main(mut app: App, root: str) needs { CoreHost, std.sys.Fs } fails 
     app.memory.shortcuts_failed = register_shortcuts(move config.shortcuts.clone())
 }
 
-priv fn asset_root(exe: str) -> str needs { std.sys.Fs } {
-    let dir = std.path.parent(exe) ?? "."
-    let contents = std.path.parent(dir) ?? "."
-    let resources = std.path.join(contents, "Resources")
-    if std.os.macos() && (std.sys.Fs.exists(std.path.join(resources, "inject/bridge.js")) ?? false) { return resources }
-    dir
+priv fn has_assets(root: str) -> bool needs { std.sys.Fs } {
+    let ui = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(std.path.join(root, "ui"))) ?? { return false }
+    let inject = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(std.path.join(root, "inject"))) ?? { return false }
+    ui.kind == .Dir && inject.kind == .Dir
 }
 
-priv fn start() -> u8 needs { Host, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+priv fn asset_root(exe: str) -> str needs { std.sys.Fs } fails { BridgeError } {
+    if !exe.is_empty() {
+        let dir = std.path.parent(exe) ?? ""
+        let contents = std.path.parent(dir) ?? ""
+        let resources = std.path.join(contents, "Resources")
+        if !contents.is_empty() && has_assets(resources) { return resources }
+        if !dir.is_empty() && has_assets(dir) { return dir }
+    }
+    if has_assets("/usr/share/lyra") { return "/usr/share/lyra" }
+    // blood run starts in the package directory.
+    if (std.sys.Fs.exists("package.blood") ?? false) && has_assets(".") { return "." }
+    fail BridgeError { message: "could not find Lyra assets: expected ui/ and inject/ beside the executable, in Contents/Resources, /usr/share/lyra, or the Blood package folder" }
+}
+
+priv fn start() -> u8 needs { Host, HostWake, DiscordPipe, std.sys.Threads, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Process, std.sys.Random, std.os.Libc, std.tasks.Tasks, http.Client } {
     let dir = config_dir() catch { ConfigError { message } => { std.sys.Stdio.eprintln("Lyra: $message"); return 1 } }
     let argv = std.os.args()
-    let invoked = if std.os.argv0_bytes() is .Some(bytes) { bytes.to_str() ?? "" } else { "" }
     let lines = std.text.join(argv, "\n")
     let rc = Host.init(std.bytes.of_str(dir), std.bytes.of_str(lines))
     if rc == 1 { return 0 }
@@ -494,14 +679,20 @@ priv fn start() -> u8 needs { Host, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.
     let app = App.new(move config)
     provide { NativeCoreHost } {
         let resolved = CoreHost.query("exe", "")
-        let root = asset_root(if resolved.is_empty() { invoked } else { resolved })
+        let root = asset_root(resolved) catch { BridgeError { message } => { std.sys.Stdio.eprintln("Lyra: $message"); desktop_call("exit", ""); return 1 } }
         open_main(mut app, root) catch { BridgeError { message } => { std.sys.Stdio.eprintln("Lyra: $message"); desktop_call("exit", ""); return 1 } }
-        queue_link(mut app, lines, std.sys.Clock.now())
-        run_app(mut app)
+        let paths = std.sync.Channel.unbounded<Option<str>>()
+        let changes = std.sync.Channel.new<str>(8)
+        defer changes.release()
+        defer paths.release()
+        let worker = start_css_worker(paths, changes)
+        run_app(mut app, .Some(paths), .Some(changes))
+        paths.close()
+        if (move worker) is .Some(thread) { std.sys.Thread.join(move thread) }
     }
     0
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, Host } { start() }
+    provide { std.sys.Host, Host, HostWake, DiscordPipe, std.os.Libc, std.sys.Threads.Live, std.tasks.PoolTasks, IntegrationHttps } { start() }
 }
