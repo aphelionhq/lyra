@@ -87,7 +87,7 @@ jobs:
         run: |
           cd target/${{ matrix.target }}/release/bundle
           files=()
-          while IFS= read -r file; do files+=("$file"); done < <(find . -type f \( -name '*.dmg' -o -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' -o -name '*.msi' -o -name '*-setup.exe' -o -name 'lyra-*.tar.gz' \))
+          while IFS= read -r file; do files+=("$file"); done < <(find . -type f \( -name '*.dmg' -o -name '*.deb' -o -name '*.rpm' -o -name 'Lyra*.AppImage' -o -name '*.msi' -o -name '*-setup.exe' -o -name 'lyra-*.tar.gz' \))
           [ "${#files[@]}" -gt 0 ]
           # One name for every system: lyra-<version>-<os>-<arch>.<type>
           case "${{ matrix.target }}" in
