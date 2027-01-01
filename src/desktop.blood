@@ -1,0 +1,186 @@
+namespace lyra
+
+/// Narrow text interface to the native ABI, replaceable by a fake layer.
+pub service CoreHost {
+    fn call(op: str, target: str, payload: str) -> i32
+    fn query(name: str, target: str) -> str
+    fn pump(timeout: u32) -> str
+}
+
+pub fn desktop_call(op: str, target: str, payload: str = "") needs { CoreHost } {
+    let _ = CoreHost.call(op, target, payload)
+}
+
+pub fn focus_window(label: str) needs { CoreHost } {
+    desktop_call("unminimize", label)
+    desktop_call("show", label)
+    desktop_call("focus", label)
+}
+
+pub fn show_main() needs { CoreHost } {
+    desktop_call("close", "miniplayer")
+    focus_window("main")
+}
+
+priv fn bounds_from_text(s: str) -> Option<Bounds> {
+    let a = s.split(" ")
+    if a.len() != 4 { return .None }
+    let x = std.num.parse_f64(a[0]) ?? { return .None }
+    let y = std.num.parse_f64(a[1]) ?? { return .None }
+    let width = std.num.parse_f64(a[2]) ?? { return .None }
+    let height = std.num.parse_f64(a[3]) ?? { return .None }
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) || !std.f64.is_finite(width) || !std.f64.is_finite(height) { return .None }
+    .Some(Bounds { x: x, y: y, width: width, height: height })
+}
+
+priv fn bounds_payload(b: Bounds) -> str { "x=${b.x}\ny=${b.y}\nwidth=${b.width}\nheight=${b.height}\n" }
+
+pub fn main_bounds(saved: Option<Bounds>, screens: str) -> str {
+    let .Some(b) = saved else { return "width=1280\nheight=720\n" }
+    if std.f64.is_finite(b.x) && std.f64.is_finite(b.y) && b.width >= 320.0 && b.width <= 8192.0 && b.height >= 240.0 && b.height <= 8192.0 {
+        for line in screens.lines() {
+            if bounds_from_text(line) is .Some(s) {
+                let overlap = std.num.min(b.x + b.width, s.x + s.width) - std.num.max(b.x, s.x)
+                if overlap >= 96.0 && b.y >= s.y - 8.0 && b.y + 48.0 <= s.y + s.height { return bounds_payload(b) }
+            }
+        }
+    }
+    "width=1280\nheight=720\n"
+}
+
+priv fn mini_bounds(saved: Option<Bounds>, screens: str) -> str {
+    let .Some(b) = saved else { return "center 320 440" }
+    if !std.f64.is_finite(b.x) || !std.f64.is_finite(b.y) || !std.f64.is_finite(b.width) || !std.f64.is_finite(b.height) { return "center 320 440" }
+    let max_w = 4096.0
+    let max_h = 4096.0
+    let primary = true
+    for line in screens.lines() {
+        if bounds_from_text(line) is .Some(s) {
+            if primary {
+                max_w = std.num.max(270.0, s.width)
+                max_h = std.num.max(340.0, s.height)
+                primary = false
+            }
+            if b.x >= s.x && b.y >= s.y && b.x < s.x + s.width - 48.0 && b.y < s.y + s.height - 48.0 {
+                let w = std.num.clamp(b.width, 270.0, std.num.max(270.0, s.width))
+                let h = std.num.clamp(b.height, 340.0, std.num.max(340.0, s.height))
+                return "${b.x} ${b.y} $w $h"
+            }
+        }
+    }
+    "center ${std.num.clamp(b.width, 270.0, max_w)} ${std.num.clamp(b.height, 340.0, max_h)}"
+}
+
+pub fn save_window_bounds(mut config: Config, label: str) needs { CoreHost } {
+    if label != "main" && label != "miniplayer" { return }
+    let flags = CoreHost.query("flags", label).split(" ")
+    if flags.contains("minimized") || flags.contains("fullscreen") { return }
+    let bounds = bounds_from_text(CoreHost.query("bounds", label))
+    if bounds.is_none() { return }
+    if label == "main" {
+        config.state.window_maximized = flags.contains("maximized")
+        if !config.state.window_maximized { config.state.window_bounds = move bounds }
+    } else { config.state.miniplayer_window_bounds = move bounds }
+}
+
+pub fn flag(value: bool) -> str { if value { "1" } else { "0" } }
+
+pub fn open_desktop(config: Config, label: str) needs { CoreHost } fails { BridgeError } {
+    let mini = label == "miniplayer"
+    if !mini && label != "settings" { fail BridgeError { message: "unknown desktop window" } }
+    if !CoreHost.query("url", label).is_empty() || !CoreHost.query("bounds", label).is_empty() { focus_window(label); return }
+    let props = if mini { "title=Lyra Miniplayer\nwidth=320\nheight=440\nmin_width=270\nmin_height=340\ndecorations=0\non_top=1\n" }
+        else { "title=Lyra Settings\nwidth=760\nheight=620\nmin_width=380\nmin_height=340\ndecorations=1\n" }
+    desktop_call("frames", label, "lyra://app/$label.html\n")
+    desktop_call("main_frames", label, "lyra://app/$label.html\n")
+    if CoreHost.call("open", label, "url=lyra://app/$label.html\n$props\nvisible=0\nresizable=1\ndevtools=${flag(config.developer.enable_dev_tools)}\n") != 0 {
+        fail BridgeError { message: "could not open desktop window" }
+    }
+    if mini { desktop_call("bounds", label, mini_bounds(config.state.miniplayer_window_bounds, CoreHost.query("screens", ""))) }
+    focus_window(label)
+    if mini { desktop_call("hide", "main") }
+}
+
+pub fn playback_progress(enabled: bool, player: PlayerState) -> Option<(bool, u64)> {
+    let .Some(video) = player.video_details else { return .None }
+    if !enabled || video.duration_seconds == 0 || !std.f64.is_finite(player.video_progress) { return .None }
+    let percent = std.num.clamp(100.0 * player.video_progress / video.duration_seconds.to_f64(), 0.0, 100.0)
+    .Some((player.track_state == PLAYING, std.f64.round(percent).to_u64()))
+}
+
+pub fn tray_menu(style: u8) -> str {
+    "style=$style\nheading\tLyra\t0\n-\nshow\tShow / hide window\t1\nplayPause\tPlay / pause\t1\nprevious\tPrevious\t1\nnext\tNext\t1\ntoggleLike\tLike\t1\ntoggleDislike\tDislike\t1\nminiplayer\tMiniplayer\t1\nsignIn\tSign in to YouTube Music\t1\nsettings\tSettings\t1\n-\nquit\tQuit Lyra\t1"
+}
+
+pub const APP_MENU: str = "menu\tLyra\nrole\tabout\nrole\tseparator\nsignIn\tSign In to YouTube Music\t\nsettings\tSettings…\tCmd+,\nminiplayer\tMiniplayer\t\nrole\tseparator\nrole\tservices\nrole\tseparator\nrole\thide\nrole\thideOthers\nrole\tshowAll\nrole\tseparator\nquit\tQuit Lyra\tCmd+Q\nmenu\tEdit\nrole\tundo\nrole\tredo\nrole\tseparator\nrole\tcut\nrole\tcopy\nrole\tpaste\nrole\tselectAll\nmenu\tView\nback\tBack\tCmd+[\nforward\tForward\tCmd+]\nreload\tReload\tCmd+R"
+
+pub fn accelerator(input: str) -> Option<str> {
+    let out: Vec<str> = []
+    let shift = false
+    let parts = input.split("+")
+    for i in 0..parts.len() {
+        let key = std.text.ascii_lower_str(parts[i].trim())
+        if i + 1 < parts.len() {
+            let modifier = match key {
+                "commandorcontrol" | "cmdorctrl" => "CommandOrControl",
+                "ctrl" | "control" => "Ctrl", "command" | "cmd" => "Cmd",
+                "meta" | "win" | "super" => "Super", "alt" | "option" => "Alt", "shift" => { shift = true; "Shift" },
+                _ => { return .None },
+            }
+            if out.contains(modifier) { return .None }
+            out.push(modifier)
+        } else {
+            let base = match key {
+                "return" => "Enter", "plus" => { if !shift { out.push("Shift") }; "Equal" },
+                "numsub" | "numpadsubtract" => "NumSub", "numdec" | "numpaddecimal" => "NumDec", "nummult" | "numpadmultiply" => "NumMult", "numdiv" | "numpaddivide" => "NumDiv",
+                "medianexttrack" => "MediaTrackNext", "mediaprevioustrack" => "MediaTrackPrevious",
+                "" => { return .None },
+                _ => {
+                    let keys: Vec<str> = ["enter", "escape", "esc", "tab", "space", "backspace", "delete", "insert", "up", "down", "left", "right", "home", "end", "pageup", "pagedown", "equal", "minus", "comma", "period", "semicolon", "quote", "backquote", "backslash", "slash", "bracketleft", "bracketright", "mediaplaypause", "mediatracknext", "mediatrackprevious", "mediastop", "volumeup", "volumedown", "volumemute", "numadd"]
+                    if key.len() != 1 && !keys.contains(key) {
+                        let offset = if key.starts_with("f") { 1 } else if key.starts_with("num") { 3 } else { return .None }
+                        let n = std.num.parse_u64(key[offset..key.len()]) ?? { return .None }
+                        if (offset == 1 && (n < 1 || n > 24)) || (offset == 3 && n > 9) { return .None }
+                    }
+                    parts[i].trim().clone()
+                },
+            }
+            out.push(base)
+        }
+    }
+    .Some(std.text.join(out, "+"))
+}
+
+pub fn register_shortcuts(move s: Shortcuts) -> Vec<str> needs { CoreHost } {
+    desktop_call("shortcut_clear", "")
+    let failed: Vec<str> = []
+    let registered: Vec<str> = []
+    for (key, input, command) in [
+        ("playPause", s.play_pause, "playPause"), ("next", s.next, "next"), ("previous", s.previous, "previous"),
+        ("thumbsUp", s.thumbs_up, "toggleLike"), ("thumbsDown", s.thumbs_down, "toggleDislike"),
+        ("volumeUp", s.volume_up, "volumeUp"), ("volumeDown", s.volume_down, "volumeDown"),
+        ("volumeMute", s.volume_mute, "toggleMute"), ("toggleShuffle", s.toggle_shuffle, "shuffle"), ("toggleRepeat", s.toggle_repeat, "cycleRepeatMode"),
+    ] {
+        if input.is_empty() { continue }
+        if accelerator(input) is .Some(normalized) {
+            let signature = std.text.ascii_lower_str(normalized)
+            if !registered.contains(signature) && CoreHost.call("shortcut", command, normalized) == 0 { registered.push(move signature); continue }
+        }
+        failed.push(key.clone())
+    }
+    failed
+}
+
+pub fn parse_deep_link(input: str) -> Option<std.json.Value> {
+    let parts = input.split("://")
+    if parts.len() != 2 || (parts[0] != "lyra" && parts[0] != "ytmd") { return .None }
+    let a = parts[1].split("/")
+    if a.len() < 2 || a.len() > 3 || a[0] != "play" || a[1].len() != 11 || !id_chars(a[1]) { return .None }
+    let watch = std.json.object()
+    watch.push("videoId", json_str(a[1]))
+    if a.len() == 3 {
+        if a[2].is_empty() || a[2].len() > 128 || !id_chars(a[2]) { return .None }
+        watch.push("playlistId", json_str(a[2]))
+    }
+    .Some(json_property("watchEndpoint", watch.finish()))
+}

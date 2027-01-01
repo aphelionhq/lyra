@@ -1,0 +1,25 @@
+namespace lyra
+
+test "only exact play deep links with valid IDs are accepted" {
+    assert parse_deep_link("ytmd://play/abc-DEF_012") == .Some(json_property("watchEndpoint", json_property("videoId", json_str("abc-DEF_012"))))
+    let .Some(target) = parse_deep_link("lyra://play/abc-DEF_012/RD_22") else { assert false; return }
+    assert field(field(target, "watchEndpoint"), "playlistId").as_str() == .Some("RD_22")
+    for invalid in ["https://play/abc-DEF_012", "lyra://pause/abc-DEF_012", "lyra://play/short", "lyra://play/abc-DEF_012/RD/a", "lyra://play/abc-DEF_012/", "lyra://play/abc-DEF_012?x", "lyra://play/abc-DEF_012#x", "lyra://play/abc-DEF_012/%41", "lyra://user@play/abc-DEF_012", "lyra://play:7/abc-DEF_012"] { assert parse_deep_link(invalid).is_none() }
+}
+
+test "normalizes Electron accelerators and rejects unknown keys" {
+    for (input, expected) in [("CommandOrControl+K", "CommandOrControl+K"), ("MediaPlayPause", "MediaPlayPause"), ("MediaPreviousTrack", "MediaTrackPrevious"), ("Meta+NumSub", "Super+NumSub"), ("Ctrl+Plus", "Ctrl+Shift+Equal")] { assert accelerator(input) == .Some(expected.clone()) }
+    assert accelerator("Ctrl+NeverAKey").is_none()
+}
+
+test "progress clamps and needs a duration" {
+    let player = PlayerState.empty()
+    assert playback_progress(true, player).is_none()
+    player.video_details = player_details(std.json.Value.parse("{\"videoId\":\"demo\",\"lengthSeconds\":200}")?, .Null, .Null)
+    player.video_progress = 55.0
+    assert playback_progress(true, player) == .Some((false, 28u64))
+    player.track_state = PLAYING
+    player.video_progress = 300.0
+    assert playback_progress(true, player) == .Some((true, 100u64))
+    assert playback_progress(false, player).is_none()
+}

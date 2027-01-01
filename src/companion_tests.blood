@@ -1,0 +1,379 @@
+namespace lyra
+
+priv fn test_dial(port: u16) -> std.os.Fd needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let until = std.sys.Clock.now() + 3 * SECOND
+    loop {
+        let dial = try std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port), .None)
+        match move dial {
+            .Ok(fd) => return move fd,
+            .Err(e) => {
+                if std.sys.Clock.now() >= until { fail e }
+                std.time.sleep(std.time.millis(10))
+            },
+        }
+    }
+}
+
+priv fn socket_http(port: u16, request: str) -> str needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let fd = test_dial(port)?
+    defer { let _ = std.sys.Net.close(move fd) ?? () }
+    std.sys.Net.send(fd, std.bytes.of_str(request))?
+    let bytes = std.bytes.Bytes.new()
+    while std.sys.Net.recv_upto(fd, mut bytes, 4096)? > 0 {}
+    bytes.to_str() ?? ""
+}
+
+priv fn test_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = http.listen(0)?
+    defer { let _ = std.sys.Net.close(move fd) ?? () }
+    std.sys.Net.local_port(fd)?
+}
+
+priv fn test_metadata() -> bool needs { HostWake, CompanionBonjour, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError } {
+    let port = test_port()?
+    let companion = Companion.new()
+    defer Companion.release(move companion)
+    companion.update(CompanionSnapshot { enabled: true, cors: true, player: PlayerState.empty() })
+    scope {
+        let worker = fork { Companion.run(companion, http.LOOPBACK, port)? }
+        let reply = try socket_http(port, "GET /metadata HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        companion.stop()
+        let _ = std.tasks.Task.join(move worker)
+        let response = reply?
+        response.starts_with("HTTP/1.1 200") && response.contains("{\"apiVersions\":[\"v1\"]}") && response.contains("access-control-allow-origin: *")
+    }
+}
+
+test "companion serves metadata over a real local socket" {
+    provide { HostWake, CompanionBonjour, std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert test_metadata()?
+    }
+}
+
+priv fn socket_post(port: u16, path: str, body: str, token: str = "") -> str needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let auth = if token.is_empty() { "" } else { "Authorization: $token\r\n" }
+    socket_http(port, "POST $path HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n$auth\r\n$body")?
+}
+
+priv fn socket_json(response: str) -> std.json.Value {
+    let start = (response.find("\r\n\r\n") ?? return std.json.Value.Null) + 4
+    std.json.Value.parse(response[start..response.len()]) ?? std.json.Value.Null
+}
+
+priv fn wait_request(c: Companion) -> Option<CompanionRequest> needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + 3 * SECOND
+    while std.sys.Clock.now() < until {
+        if c.receive() is .Some(value) { return .Some(value.clone()) }
+        std.time.sleep(std.time.millis(5))
+    }
+    .None
+}
+
+priv fn test_pairing() -> bool needs { HostWake, CompanionBonjour, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError } {
+    let port = test_port()?
+    let c = Companion.new()
+    defer Companion.release(move c)
+    scope {
+        let worker = fork { Companion.run(c, http.LOOPBACK, port)? }
+        defer {
+            c.stop()
+            let _ = std.tasks.Task.join(move worker)
+        }
+        let deadline = std.sys.Clock.now() + PAIRING_WINDOW
+        c.update(CompanionSnapshot { enabled: true, pairing_until: deadline, player: PlayerState.empty() })
+        let issued = socket_post(port, CODE_ROUTE, "{\"appId\":\"mobile\",\"appName\":\"Test App\",\"appVersion\":\"1.0.0-beta.1\"}")?
+        assert issued.starts_with("HTTP/1.1 200")
+        assert issued.contains("x-ratelimit-limit: 5")
+        let code = (socket_json(issued).get("code") ?? std.json.Value.Null).as_str() ?? ""
+        assert code.len() == 4
+        let body = "{\"appId\":\"mobile\",\"code\":\"$code\"}"
+        let pair = fork { socket_post(port, TOKEN_ROUTE, body)? }
+        let id: u64 = match wait_request(c) { .Some(.OpenApproval { id, .. }) => id, _ => { assert false; 0 } }
+        c.answer(id, .Accepted)
+        let (store, window, token) = match wait_request(c) { .Some(.StoreToken { id, deadline, token }) => (id, deadline, token.clone()), _ => { assert false; (0u64, 0u64, CompanionToken { id: "", app_id: "", app_name: "", app_version: "", hash: "" }) } }
+        assert window == deadline
+        c.update(CompanionSnapshot { enabled: true, player: PlayerState.empty(), tokens: [token.clone()] })
+        c.answer(store, .Accepted)
+        let granted = std.tasks.Task.join(move pair)?
+        let actual = (socket_json(granted).get("token") ?? std.json.Value.Null).as_str() ?? ""
+        assert actual.len() == 512
+        assert token.hash.len() == 64
+        assert token.hash == companion_hash(actual)
+        let request = "GET $PLAYLISTS_ROUTE HTTP/1.1\r\nHost: localhost\r\nAuthorization: $actual\r\n\r\n"
+        let playlists = fork { socket_http(port, request)? }
+        assert wait_request(c) is .Some(.CloseApproval { .. })
+        let list: u64 = match wait_request(c) { .Some(.Playlists { id }) => id, _ => { assert false; 0 } }
+        c.answer(list, .Playlists { items: [Playlist { id: "one", title: "First" }] })
+        assert (std.tasks.Task.join(move playlists)?).contains("[{\"id\":\"one\",\"title\":\"First\"}]")
+        c.update(CompanionSnapshot { enabled: true, pairing_until: std.sys.Clock.now() + PAIRING_WINDOW, player: PlayerState.empty() })
+        assert socket_post(port, TOKEN_ROUTE, body)?.contains("AUTHORIZATION_INVALID")
+        true
+    }
+}
+
+test "companion pairs once and persists only the token hash over real sockets" {
+    provide { HostWake, CompanionBonjour, std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert test_pairing()?
+    }
+}
+
+priv fn test_routes() -> bool needs { HostWake, CompanionBonjour, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError } {
+    let port = test_port()?
+    let c = Companion.new()
+    defer Companion.release(move c)
+    let player = PlayerState.empty()
+    player.video_details = .Some(VideoDetails { id: "sample", author: "", channel_id: "", title: "", album: .None, album_id: .None, like_status: -1, thumbnails: [], duration_seconds: 180, is_live: false, video_type: -1 })
+    player.has_full_metadata = true
+    let tokens: Vec<CompanionToken> = []
+    for name in ["one", "two"] {
+        tokens.push(CompanionToken { id: name.clone(), app_id: name.clone(), app_name: name.clone(), app_version: "1.0.0", hash: companion_hash(name) })
+    }
+    c.update(CompanionSnapshot { enabled: true, cors: true, player: move player, tokens: move tokens })
+    scope {
+        let worker = fork { Companion.run(c, http.LOOPBACK, port)? }
+        defer {
+            c.stop()
+            let _ = std.tasks.Task.join(move worker)
+        }
+        let preflight = socket_http(port, "OPTIONS /api/v1/state HTTP/1.1\r\nHost: localhost\r\nOrigin: http://example.test\r\nAccess-Control-Request-Method: GET\r\nAccess-Control-Request-Headers: authorization\r\n\r\n")?
+        assert preflight.starts_with("HTTP/1.1 204")
+        assert preflight.contains("access-control-allow-headers: authorization")
+        assert socket_http(port, "GET /api/v1/state HTTP/1.1\r\nHost: localhost\r\n\r\n")?.contains("{\"error\":\"UNAUTHORIZED\"}")
+        let request = "GET /api/v1/state HTTP/1.1\r\nHost: localhost\r\nAuthorization: one\r\n\r\n"
+        let response = socket_http(port, request)?
+        assert response.contains("x-ratelimit-reset: 5")
+        assert response.contains("\"metadataFilled\":true")
+        assert response.contains("\"playlistId\":null")
+        assert socket_http(port, request)?.starts_with("HTTP/1.1 429")
+        assert socket_http(port, request.replace("one", "two"))?.starts_with("HTTP/1.1 200")
+        for invalid in ["{\"command\":\"setVolume\",\"data\":101}", "{\"command\":\"queueMove\",\"data\":{\"fromIndex\":-1,\"toIndex\":0}}", "{\"command\":\"repeatMode\",\"data\":3}"] {
+            assert socket_post(port, COMMAND_ROUTE, invalid, "one")?.contains("FST_ERR_VALIDATION")
+        }
+        assert socket_post(port, COMMAND_ROUTE, "{\"command\":\"repeatMode\",\"data\":-1}", "one")?.contains("INVALID_REPEAT_MODE")
+        assert socket_post(port, COMMAND_ROUTE, "{\"command\":\"seekTo\",\"data\":181}", "one")?.contains("INVALID_SEEK_POSITION")
+        assert socket_post(port, COMMAND_ROUTE, "{\"command\":\"play\"}", "one")?.starts_with("HTTP/1.1 429")
+        let good = fork { socket_post(port, COMMAND_ROUTE, "{\"command\":\"repeatMode\",\"data\":2}", "two")? }
+        let (id, command, data) = match wait_request(c) { .Some(.Command { id, command, data }) => (id, command.clone(), data.clone()), _ => { assert false; (0u64, "", std.json.Value.Null) } }
+        assert command == "repeatMode"
+        assert data.as_str() == .Some("ONE")
+        c.answer(id, .Accepted)
+        assert (std.tasks.Task.join(move good)?).starts_with("HTTP/1.1 204")
+        let app = "{\"appId\":\"mobile\",\"appName\":\"Test App\",\"appVersion\":\"1.0.0\"}"
+        for _ in 0..5 { assert socket_post(port, CODE_ROUTE, app)?.contains("AUTHORIZATION_DISABLED") }
+        let limited = socket_post(port, CODE_ROUTE, app)?
+        assert limited.starts_with("HTTP/1.1 429")
+        assert limited.contains("retry-after: 60")
+        assert socket_post(port, COMMAND_ROUTE, "{\"command\":\"play\",\"data\":{\"__proto__\":{}}}")?.contains("FST_ERR_CTP_INVALID_JSON_BODY")
+        assert socket_http(port, "POST /api/v1/command HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1048577\r\n\r\n")?.contains("FST_ERR_CTP_BODY_TOO_LARGE")
+        true
+    }
+}
+
+test "companion HTTP validates, limits, authorizes and maps requests over real sockets" {
+    provide { HostWake, CompanionBonjour, std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert test_routes()?
+    }
+}
+
+priv fn read_upgrade(fd: std.os.Fd, mut bytes: std.bytes.Bytes) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    loop {
+        if bytes.len() >= 4 {
+            let src = bytes.view_of()
+            for end in 0..bytes.len() - 3 {
+                if src[end..end + 4] == b"\r\n\r\n" {
+                    let text = std.bytes.to_str(src[0..end]) ?? ""
+                    bytes.consume(end + 4)
+                    return text
+                }
+            }
+        }
+        if std.sys.Net.recv_upto(fd, mut bytes, 4096)? == 0 { return "" }
+    }
+}
+
+priv fn receive_frame(fd: std.os.Fd, mut bytes: std.bytes.Bytes) -> (u8, str) needs { std.sys.Net } fails { std.sys.IoError } {
+    loop {
+        match http.ws_decode_frame(bytes.view_of(), MAX_COMPANION_BODY) {
+            .Incomplete => if std.sys.Net.recv_upto(fd, mut bytes, 4096)? == 0 { return (0, "") },
+            .Frame { frame, consumed } => {
+                bytes.consume(consumed)
+                return (frame.opcode, std.bytes.to_str(frame.payload) ?? "")
+            },
+            _ => return (0, ""),
+        }
+    }
+}
+
+priv fn send_frame(fd: std.os.Fd, text: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let frame = http.ws_encode_frame(true, 1, std.bytes.of_str(text), .Some([11, 22, 33, 44]))
+    std.sys.Net.send(fd, frame.view_of())?
+}
+
+priv fn test_realtime() -> bool needs { HostWake, CompanionBonjour, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError } {
+    let port = test_port()?
+    let c = Companion.new()
+    defer Companion.release(move c)
+    let token = CompanionToken { id: "fixture", app_id: "fixture", app_name: "Fixture", app_version: "1.0.0", hash: companion_hash("fixture") }
+    c.update(CompanionSnapshot { enabled: true, cors: true, player: PlayerState.empty(), tokens: [token.clone()] })
+    scope {
+        let worker = fork { Companion.run(c, http.LOOPBACK, port)? }
+        defer {
+            c.stop()
+            let _ = std.tasks.Task.join(move worker)
+        }
+        let request = "GET /socket.io/?EIO=4&transport=websocket HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nOrigin: http://example.test\r\n\r\n"
+        {
+            let fd = test_dial(port)?
+            defer { let _ = std.sys.Net.close(move fd) ?? () }
+            std.sys.Net.send(fd, std.bytes.of_str(request))?
+            let bytes = std.bytes.Bytes.new()
+            let head = read_upgrade(fd, mut bytes)?
+            assert head.starts_with("HTTP/1.1 101")
+            assert head.contains("Access-Control-Allow-Origin: *")
+            let (_open_op, opening) = receive_frame(fd, mut bytes)?
+            assert opening.starts_with("0{")
+            send_frame(fd, "40/api/v1/realtime,{\"token\":\"invalid\"}")?
+            let (_reject_op, rejected) = receive_frame(fd, mut bytes)?
+            assert rejected == "44/api/v1/realtime,{\"message\":\"Authentication not provided or invalid\"}"
+        }
+        c.update(CompanionSnapshot { enabled: true, player: PlayerState.empty(), tokens: [token.clone()] })
+        let fd = test_dial(port)?
+        defer { let _ = std.sys.Net.close(move fd) ?? () }
+        std.sys.Net.send(fd, std.bytes.of_str(request))?
+        let bytes = std.bytes.Bytes.new()
+        let head = read_upgrade(fd, mut bytes)?
+        assert head.starts_with("HTTP/1.1 101")
+        assert !head.contains("Access-Control-Allow-Origin")
+        let (_open_op, opening) = receive_frame(fd, mut bytes)?
+        assert opening.starts_with("0{")
+        send_frame(fd, "40/api/v1/realtime,{\"token\":\"fixture\"}")?
+        let (_ack_op, accepted) = receive_frame(fd, mut bytes)?
+        assert accepted.starts_with("40/api/v1/realtime,")
+        let player = PlayerState.empty()
+        player.volume = 27
+        c.update(CompanionSnapshot { enabled: true, player: move player, tokens: [token.clone()] })
+        let (_state_op, update) = receive_frame(fd, mut bytes)?
+        assert update.starts_with("42/api/v1/realtime,[\"state-update\",")
+        assert update.contains("\"volume\":27")
+        c.publish(.PlaylistCreated { item: Playlist { id: "one", title: "First" } })
+        let (_create_op, created) = receive_frame(fd, mut bytes)?
+        assert created.starts_with("42/api/v1/realtime,[\"playlist-created\",")
+        c.publish(.PlaylistDeleted { id: "one" })
+        let (_delete_op, deleted) = receive_frame(fd, mut bytes)?
+        assert deleted == "42/api/v1/realtime,[\"playlist-deleted\",\"one\"]"
+        c.update(CompanionSnapshot { enabled: true, player: PlayerState.empty() })
+        let (closed, _payload) = receive_frame(fd, mut bytes)?
+        closed == 8
+    }
+}
+
+test "companion realtime authenticates, publishes and revokes over a real WebSocket" {
+    provide { HostWake, CompanionBonjour, std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert test_realtime()?
+    }
+}
+
+priv fn test_lifecycle() -> bool needs { HostWake, CompanionBonjour, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError } {
+    let occupied = http.listen(0)?
+    let port = std.sys.Net.local_port(occupied) catch { std.sys.IoError { kind, path } => { let _ = std.sys.Net.close(move occupied) ?? (); fail std.sys.IoError { kind, path: path.clone() } } }
+    let c = Companion.new()
+    defer Companion.release(move c)
+    scope {
+        let worker = fork { Companion.run(c, http.LOOPBACK, port)? }
+        defer {
+            c.stop()
+            let _ = std.tasks.Task.join(move worker)
+        }
+        let deadline = std.sys.Clock.now() + PAIRING_WINDOW
+        c.update(CompanionSnapshot { enabled: true, pairing_until: deadline, player: PlayerState.empty() })
+        let request = wait_request(c)
+        let _ = std.sys.Net.close(move occupied) ?? ()
+        assert match request { .Some(.Error { message: .Some(message) }) => message.contains("already in use"), _ => false }
+        assert wait_request(c) is .Some(.Error { message: .None })
+        let issued = socket_post(port, CODE_ROUTE, "{\"appId\":\"mobile\",\"appName\":\"Test App\",\"appVersion\":\"1.0.0\"}")?
+        let code = (socket_json(issued).get("code") ?? std.json.Value.Null).as_str() ?? ""
+        assert code.len() == 4
+        let body = "{\"appId\":\"mobile\",\"code\":\"$code\"}"
+        {
+            let fd = test_dial(port)?
+            defer { let _ = std.sys.Net.close(move fd) ?? () }
+            std.sys.Net.send(fd, std.bytes.of_str("POST $TOKEN_ROUTE HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body"))?
+            assert wait_request(c) is .Some(.OpenApproval { .. })
+        }
+        assert wait_request(c) is .Some(.CloseApproval { .. })
+        c.update(CompanionSnapshot { pairing_until: deadline, player: PlayerState.empty() })
+        assert wait_request(c) is .Some(.ClearPairing { .. })
+        let stop_at = std.sys.Clock.now() + SECOND
+        while true {
+            match move (try std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port), .None)) {
+                .Ok(fd) => { let _ = std.sys.Net.close(move fd) ?? () },
+                .Err(_) => break,
+            }
+            assert std.sys.Clock.now() < stop_at
+            let _ = std.tasks.sleep(std.time.millis(5)) ?? ()
+        }
+        c.update(CompanionSnapshot { enabled: true, player: PlayerState.empty() })
+        socket_http(port, "GET /metadata HTTP/1.1\r\nHost: localhost\r\n\r\n")?.starts_with("HTTP/1.1 200")
+    }
+}
+
+test "companion recovers from a busy port, cancels disconnected pairing and restarts" {
+    provide { HostWake, CompanionBonjour, std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert test_lifecycle()?
+    }
+}
+
+@target(os: "macos")
+test "companion registers Bonjour in process" {
+    provide { CompanionBonjour } {
+        let handle = bonjour_start(9)
+        defer bonjour_stop(handle)
+        assert handle != 0
+    }
+}
+
+priv fn test_ipc(path: str) -> bool needs { HostWake, CompanionBonjour, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError } {
+    let port = test_port()?
+    let c = Companion.new()
+    defer Companion.release(move c)
+    c.update(CompanionSnapshot { enabled: true, player: PlayerState.empty() })
+    scope {
+        let worker = fork { Companion.run(c, http.LOOPBACK, port, path)? }
+        defer {
+            c.stop()
+            let _ = std.tasks.Task.join(move worker)
+        }
+        let _ = socket_http(port, "GET /metadata HTTP/1.1\r\nHost: localhost\r\n\r\n")?
+        let fd = std.os.unix_connect(path) catch { std.os.Errno { code } => fail std.sys.io_of(code, path) }
+        defer { let _ = std.sys.Net.close(move fd) ?? () }
+        std.sys.Net.send(fd, b"\x01\x00\x00\x00\x02\x00\x00\x00v1")?
+        let bytes = std.bytes.Bytes.new()
+        while bytes.len() < 24 {
+            if std.sys.Net.recv_upto(fd, mut bytes, 4096)? == 0 { break }
+        }
+        assert bytes.len() >= 24
+        assert bytes.view_of()[0..8] == b"\x02\x00\x00\x00\x0c\x00\x00\x00"
+        assert bytes.view_of()[12..24] == b"state-update"
+        let wire = bytes.view_of()
+        let len = wire[8].to_u64() + 256 * wire[9].to_u64() + 65536 * wire[10].to_u64()
+        while bytes.len() < 24 + len {
+            if std.sys.Net.recv_upto(fd, mut bytes, 4096)? == 0 { break }
+        }
+        assert (std.bytes.to_str(bytes.view_of()[24..24 + len]) ?? "").contains("\"trackState\":-1")
+        bytes.clear()
+        std.sys.Net.send(fd, b"\x03\x00\x00\x00")?
+        while bytes.len() < 4 {
+            if std.sys.Net.recv_upto(fd, mut bytes, 4096)? == 0 { break }
+        }
+        assert bytes.view_of() == b"\x04\x00\x00\x00"
+    }
+    ipc_identity(path).is_none()
+}
+
+@target(os: "macos", os: "linux")
+test "companion local socket negotiates v1 and removes its own path on shutdown" {
+    provide { HostWake, CompanionBonjour, std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let uuid = std.Uuid.v4()?
+        assert test_ipc("/tmp/lyra-${uuid.text()}")?
+    }
+}

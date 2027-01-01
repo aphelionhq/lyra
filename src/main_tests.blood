@@ -1,0 +1,169 @@
+namespace lyra
+
+priv layer FakeCoreHost(out: std.sync.Channel<str>, events: std.sync.Channel<str>): CoreHost {
+    fn call(op: str, label: str, payload: str) -> i32 {
+        let _ = out.try_send("$op\t$label\t$payload")
+        0
+    }
+    fn query(name: str, label: str) -> str {
+        if name == "url" && label == "main" { return HOME }
+        ""
+    }
+    fn pump(_timeout: u32) -> str { events.try_recv().ok() ?? "quit\t\t\n" }
+}
+
+priv fn app_message(label: str, url: str, command: str, payload: str) -> str {
+    "message\t$label\t$url\n{\"id\":1,\"command\":${std.json.encode(command)},\"payload\":$payload}"
+}
+
+/// The event loop without workers.
+priv fn run_offline(mut app: App) needs { CoreHost, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let discord = std.sync.Channel.unbounded<DiscordInput>()
+    let discord_results = std.sync.Channel.unbounded<bool>()
+    let lastfm = std.sync.Channel.unbounded<LastFmInput>()
+    let fm_results = std.sync.Channel.unbounded<LastFmOutput>()
+    let updates = std.sync.Channel.new<(u64, bool)>(1)
+    let update_results = std.sync.Channel.unbounded<UpdateResult>()
+    let companion = Companion.new()
+    let waker = Option<std.sys.Waker>.None
+    defer discord.release()
+    defer discord_results.release()
+    defer lastfm.release()
+    defer fm_results.release()
+    defer updates.release()
+    defer update_results.release()
+    defer Companion.release(move companion)
+    run_events(mut app, discord, discord_results, lastfm, fm_results, updates, update_results, waker, companion)
+    if (move waker) is .Some(w) { std.sys.Waker.release(move w) }
+}
+
+test "fake host runs the loop with origin and label enforcement" {
+    let out = std.sync.Channel.new<str>(32)
+    let events = std.sync.Channel.new<str>(8)
+    defer std.sync.Channel.close_drain(move events) { move _item => () }
+    defer std.sync.Channel.close_drain(move out) { move _item => () }
+    let _ = events.try_send(app_message("main", "https://music.youtube.com.evil.test/", "ytm_event", "{\"name\":\"updateVideoProgress\",\"args\":[99]}"))
+    let _ = events.try_send(app_message("main", HOME, "config_get", "{}"))
+    let _ = events.try_send(app_message("settings", "lyra://app/settings.html", "ytm_event", "{\"name\":\"updateVideoProgress\",\"args\":[22]}"))
+    let _ = events.try_send(app_message("main", HOME, "ytm_event", "{\"name\":\"updateVideoProgress\",\"args\":[7]}"))
+    let _ = events.try_send(app_message("main", HOME, "open_window", "{\"name\":\"settings\"}"))
+    let app = App.new(ConfigStore { path: "unused", current: Config.default() })
+    provide { std.sys.Host, FakeCoreHost(out, events) } { run_offline(mut app) }
+    assert app.player.video_progress == 7.0 && app.done
+    let saw_main_denied = false
+    let saw_settings_denied = false
+    let saw_emit = false
+    let saw_open = false
+    while out.try_recv().ok() is .Some(line) {
+        saw_main_denied = saw_main_denied || (line.starts_with("eval\tmain\t") && line.contains("command not allowed"))
+        saw_settings_denied = saw_settings_denied || (line.starts_with("eval\tsettings\t") && line.contains("command not allowed"))
+        saw_emit = saw_emit || (line.starts_with("eval\tminiplayer\t") && line.contains("__lyraHost?.emit"))
+        saw_open = saw_open || line.starts_with("open\tsettings\t")
+        assert !line.contains("evil.test")
+    }
+    assert saw_main_denied && saw_settings_denied && saw_emit && saw_open
+}
+
+test "private windows require the matching local page" {
+    assert command_allowed("settings", "lyra://app/settings.html#appearance", "config_set")
+    assert command_allowed("miniplayer", "lyra://app/miniplayer.html", "player_get")
+    assert !command_allowed("miniplayer", "lyra://app/settings.html", "player_get")
+    assert !command_allowed("main", "https://accounts.google.com/", "open_window")
+    assert !command_allowed("main", "https://user@music.youtube.com/", "open_window")
+    assert !command_allowed("unknown", "lyra://app/settings.html", "config_get")
+}
+
+priv fn test_token(app_id: str, hash: str) -> CompanionToken {
+    CompanionToken { id: "id-$hash", app_id: app_id.clone(), app_name: "Deck", app_version: "1.0.0", hash: hash.clone() }
+}
+
+test "a companion app gets access only after the user allows it and the hash is saved" {
+    let out = std.sync.Channel.new<str>(64)
+    let events = std.sync.Channel.new<str>(8)
+    defer std.sync.Channel.close_drain(move events) { move _item => () }
+    defer std.sync.Channel.close_drain(move out) { move _item => () }
+    provide { std.sys.Host, FakeCoreHost(out, events) } {
+        let dir = std.r#test.TempDir.with_prefix("lyra-companion")?
+        defer dir.close_quiet()
+        let path = dir.join("config.json")?
+        let app = App.new(ConfigStore { path: path.clone(), current: Config.default() })
+        let page = "lyra://app/authorize.html?id=w1"
+        // Nobody opened pairing yet.
+        companion_request(mut app, .StoreToken { id: 1, deadline: 0, token: test_token("deck", "a") }, 5)
+        assert app.companion_replies.len() == 1 && app.companion_replies[0].1 is .Rejected
+        handle_host_event(mut app, app_message("settings", "lyra://app/settings.html", "memory_set", "{\"companionServerAuthWindowEnabled\":true}"), 10)
+        let deadline = app.pairing_until
+        assert deadline == 10 + PAIRING_WINDOW
+        companion_request(mut app, .OpenApproval { id: 2, window: "w1", app_name: "Deck", code: "1234" }, 11)
+        // Another window cannot decide, and the decision counts once.
+        handle_host_event(mut app, app_message("authorize-w2", "lyra://app/authorize.html?id=w2", "companion_decide", "{\"id\":\"w1\",\"allow\":true}"), 12)
+        assert app.companion_replies.len() == 1
+        handle_host_event(mut app, app_message("authorize-w1", page, "companion_decide", "{\"id\":\"w1\",\"allow\":true}"), 13)
+        handle_host_event(mut app, app_message("authorize-w1", page, "companion_decide", "{\"id\":\"w1\",\"allow\":false}"), 13)
+        assert app.companion_replies.len() == 2 && app.companion_replies[1].0 == 2 && app.companion_replies[1].1 is .Accepted
+        companion_request(mut app, .StoreToken { id: 3, deadline: deadline - 1, token: test_token("deck", "b") }, 14)
+        assert app.companion_replies[2].1 is .Rejected && app.config.current.integrations.companion_server_auth_tokens.len() == 0
+        companion_request(mut app, .StoreToken { id: 4, deadline: deadline, token: test_token("deck", "c") }, 15)
+        assert app.companion_replies[3].1 is .Accepted && app.pairing_until == 0 && !app.memory.companion_server_auth_window_enabled
+        assert std.sys.Fs.read_text(path)?.contains("\"hash\": \"c\"")
+        assert !std.json.encode(companion_apps(app.config.current)).contains("hash")
+        companion_request(mut app, .CloseApproval { window: "w1" }, 16)
+        assert app.approvals.len() == 0
+        handle_host_event(mut app, app_message("settings", "lyra://app/settings.html", "companion_revoke", "{\"id\":\"id-c\"}"), 17)
+        assert app.config.current.integrations.companion_server_auth_tokens.len() == 0
+    }
+}
+
+test "closing the approval window denies the companion app" {
+    let out = std.sync.Channel.new<str>(64)
+    let events = std.sync.Channel.new<str>(8)
+    defer std.sync.Channel.close_drain(move events) { move _item => () }
+    defer std.sync.Channel.close_drain(move out) { move _item => () }
+    provide { std.sys.Host, FakeCoreHost(out, events) } {
+        let app = App.new(ConfigStore { path: "unused", current: Config.default() })
+        companion_request(mut app, .OpenApproval { id: 2, window: "w1", app_name: "Deck", code: "1234" }, 1)
+        handle_host_event(mut app, "close\tauthorize-w1\t\n", 2)
+        assert app.companion_replies.len() == 1 && app.companion_replies[0].1 is .Rejected
+    }
+}
+
+test "playlist answers reach the request that asked" {
+    let out = std.sync.Channel.new<str>(64)
+    let events = std.sync.Channel.new<str>(8)
+    defer std.sync.Channel.close_drain(move events) { move _item => () }
+    defer std.sync.Channel.close_drain(move out) { move _item => () }
+    provide { std.sys.Host, FakeCoreHost(out, events) } {
+        let app = App.new(ConfigStore { path: "unused", current: Config.default() })
+        companion_request(mut app, .Playlists { id: 7 }, 1)
+        companion_request(mut app, .Playlists { id: 8 }, 1)
+        handle_host_event(mut app, app_message("main", HOME, "ytm_event", "{\"name\":\"playlists\",\"args\":[\"${playlist_request_id(8)}\",[{\"id\":\"PL1\",\"title\":\"One\"}]]}"), 2)
+        assert app.companion_replies.len() == 1 && app.companion_replies[0].0 == 8 && app.playlist_requests.len() == 1
+        assert app.companion_replies[0].1 is .Playlists { items } && items.len() == 1 && items[0].title == "One"
+    }
+}
+
+test "a missing Last.fm session is not a keychain error" {
+    let out = std.sync.Channel.new<str>(8)
+    let events = std.sync.Channel.new<str>(1)
+    defer std.sync.Channel.close_drain(move events) { move _item => () }
+    defer std.sync.Channel.close_drain(move out) { move _item => () }
+    provide { std.sys.Host, FakeCoreHost(out, events) } {
+        assert lastfm_host_result(.ReadSession) is .HostResult { ok, key } && ok && key.is_none()
+    }
+}
+
+test "only the miniplayer page can drag its window" {
+    let out = std.sync.Channel.new<str>(16)
+    let events = std.sync.Channel.new<str>(1)
+    defer std.sync.Channel.close_drain(move events) { move _item => () }
+    defer std.sync.Channel.close_drain(move out) { move _item => () }
+    provide { std.sys.Host, FakeCoreHost(out, events) } {
+        let app = App.new(ConfigStore { path: "unused", current: Config.default() })
+        handle_host_event(mut app, app_message("main", HOME, "drag_window", "{}"), 1)
+        while out.try_recv().ok() is .Some(line) { assert !line.contains("drag\t") && !line.starts_with("drag") }
+        handle_host_event(mut app, app_message("miniplayer", "lyra://app/miniplayer.html", "drag_window", "{}"), 2)
+        let dragged = false
+        while out.try_recv().ok() is .Some(line) { if line.contains("drag") && line.contains("miniplayer") && !line.contains("eval") { dragged = true } }
+        assert dragged
+    }
+}

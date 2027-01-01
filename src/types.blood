@@ -1,0 +1,100 @@
+/// Types every part of Lyra shares. JSON names follow ytmdesktop, the companion API depends on them.
+namespace lyra
+
+pub const VERSION: str = "0.2.0"
+
+/// Track state of the companion API.
+pub const UNKNOWN: i32 = -1
+pub const PAUSED: i32 = 0
+pub const PLAYING: i32 = 1
+pub const BUFFERING: i32 = 2
+
+@derive(std.Json, Eq, Show)
+pub struct Thumbnail { url: str, width: u32, height: u32 }
+
+/// `like_status`: -1 unknown, 0 dislike, 1 indifferent, 2 like.
+/// `video_type`: -1 unknown, 0 audio, 1 video, 2 uploaded, 3 podcast.
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct VideoDetails {
+    author: str
+    channel_id: str
+    title: str
+    album: Option<str>
+    album_id: Option<str>
+    like_status: i32
+    thumbnails: Vec<Thumbnail>
+    duration_seconds: u32
+    id: str
+    is_live: bool
+    video_type: i32
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct QueueItem {
+    thumbnails: Vec<Thumbnail>
+    title: str
+    author: str
+    duration: str
+    selected: bool
+    video_id: str
+    counterparts: Option<Vec<QueueItem>>
+}
+
+/// `repeat_mode`: -1 unknown, 0 none, 1 all, 2 one. `selected_item_index` is -1 without a selection.
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct Queue {
+    autoplay: bool
+    items: Vec<Option<QueueItem>>
+    automix_items: Vec<Option<QueueItem>>
+    is_generating: bool
+    is_infinite: bool
+    repeat_mode: i32
+    selected_item_index: i32
+    shuffle_enabled: bool
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct PlayerState {
+    video_details: Option<VideoDetails>
+    playlist_id: Option<str>
+    track_state: i32
+    queue: Option<Queue>
+    video_progress: f64
+    volume: u32
+    muted: bool
+    ad_playing: bool
+    has_full_metadata: bool
+}
+
+pub fn PlayerState.empty() -> PlayerState {
+    PlayerState {
+        video_details: .None, playlist_id: .None, track_state: UNKNOWN, queue: .None, video_progress: 0.0,
+        volume: 0, muted: false, ad_playing: false, has_full_metadata: false,
+    }
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Playlist { id: str, title: str }
+
+/// Values the settings page shows that do not survive a restart.
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct Memory {
+    companion_server_auth_window_enabled: bool
+    companion_server_error: Option<str>
+    discord_presence_connection_failed: bool
+    shortcuts_failed: Vec<str>
+    last_fm_signed_in: bool
+    last_fm_status: Option<str>
+    /// "loading", "ready" or "error: ..."
+    ytm_status: str
+}
+
+/// A companion app that may control the player. Only the SHA-256 of its token is kept.
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct CompanionToken { id: str, app_id: str, app_name: str, app_version: str, hash: str }

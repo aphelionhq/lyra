@@ -1,0 +1,146 @@
+namespace host_mac_smoke
+
+
+fn call(op: str, target: str, value: str = "") -> i32 needs { lyra.Host } {
+    lyra.Host.call(op, target, value)
+}
+
+fn query(op: str, target: str = "") -> str needs { lyra.Host } {
+    let buf = Vec.filled<u8>(4096, 0)
+    let n = lyra.Host.query(op, target, mut buf)
+    std.text.from_utf8_slice(buf.view_of()[0..n]) ?? ""
+}
+
+fn expect_event(expected: str, forever: bool = false) needs { lyra.Host, std.sys.Clock, std.sys.Stdio } {
+    let timer = std.time.Timer.start()
+    let buf = Vec.filled<u8>(32768, 0)
+    while timer.elapsed_ms() < 8000 {
+        let tiny = Vec.filled<u8>(1, 23)
+        let n = lyra.Host.pump(if forever { std.u32.MAX } else { 250 }, mut tiny)
+        if n == 0 { continue }
+        assert tiny[0] == 23
+        assert n <= buf.len()
+        assert lyra.Host.pump(0, mut buf) == n
+        let event = std.text.from_utf8_slice(buf.view_of()[0..n]) ?? ""
+        assert !event.ends_with("\niframe-must-not-post")
+        std.sys.Stdio.eprintln(event)
+        if event == expected { return }
+    }
+    std.sys.Stdio.eprintln("missing event: $expected")
+    assert false
+}
+
+fn wake_worker() needs { lyra.HostWake, std.tasks.Tasks } {
+    std.tasks.sleep(std.time.millis(250)) ?? ()
+    lyra.HostWake.wake()
+}
+
+pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let args = std.os.args()
+    assert args.len() >= 1
+    let dir = args[0]
+    provide { lyra.Host, lyra.HostWake, std.tasks.PoolTasks } {
+        let rc = lyra.Host.init(dir, std.text.join(args, "\n"))
+        if args.len() > 1 && args[1] == "--forward" {
+            assert rc == 1
+            return
+        }
+        assert rc == 0
+        assert call("autostart", "", "1") == -2
+        assert call("notify", "", "test\nsilent") == -2
+        assert query("autostart").is_empty()
+        assert query("theme") == "light" || query("theme") == "dark"
+        assert !query("webview").is_empty()
+        assert !query("screens").is_empty()
+        assert query("exe").starts_with("/") && query("exe").ends_with("/smoke")
+        assert call("browser", "", "http://example.invalid/") == -1
+        let account = "host-mac-smoke:$dir"
+        assert call("secret", account, "test sentinel") == 0
+        assert query("secret", account) == "test sentinel"
+        assert call("secret", account, "updated sentinel") == 0
+        assert query("secret", account) == "updated sentinel"
+        assert call("secret", account) == 0
+        assert query("secret", account).is_empty()
+        assert call("tray", "", "style=0\nstart\tSmoke\t1\n-\nnoop\tDisabled\t0") == 0
+        assert call("appmenu", "", "menu\tLyra\nrole\tabout\n-\nsettings\tSettings…\tCmd+,\nrole\tquit\nmenu\tEdit\nrole\tcopy") == 0
+        assert call("shortcut", "probe", "CommandOrControl+Shift+Option+9") == 0
+        assert call("shortcut", "duplicate", "CommandOrControl+Shift+Option+9") == -1
+        assert call("shortcut", "unsupported-media-key", "MediaPlayPause") == -1
+        assert call("shortcut_clear", "") == 0
+        assert call("shortcut", "probe", "CommandOrControl+Shift+Option+9") == 0
+        assert call("asset", "../bad.html", "bad") == -1
+        assert call("asset", "main.html", r"<!doctype html><script>window.unsafeInline=true</script><script defer src='/main.js'></script><iframe src='/child.html'></iframe><iframe src='/blocked.html'></iframe><video src='/silent.mp4' muted autoplay playsinline></video>") == 0
+        assert call("asset", "child.html", r"<!doctype html><script defer src='/child.js'></script>") == 0
+        assert call("asset", "blocked.html", r"<!doctype html><script defer src='/blocked.js'></script>") == 0
+        assert call("asset", "main.js", r"addEventListener('load', () => webkit.messageHandlers.lyra.postMessage(window.unsafeInline ? 'CSP failed' : ('ready:' + document.body.dataset.injected + ':' + document.body.dataset.child + ':' + document.body.dataset.blocked))); const v=document.querySelector('video');v.addEventListener('timeupdate',()=>{if(v.currentTime>0.2&&!v.paused){v.pause();webkit.messageHandlers.lyra.postMessage('silent playback advanced')}});") == 0
+        assert call("asset", "child.js", r"parent.document.body.dataset.child='yes';webkit.messageHandlers.lyra.postMessage('iframe-must-not-post');") == 0
+        assert call("asset", "blocked.js", r"parent.document.body.dataset.blocked='yes';") == 0
+        let video = std.sys.Fs.read("silent.mp4")?
+        assert lyra.Host.call("asset", "silent.mp4", video) == 0
+        assert call("script", "main", r"document.addEventListener('DOMContentLoaded',()=>document.body.dataset.injected='yes')") == 0
+        assert call("frames", "main", "lyra://app/main.html\nlyra://*.app/child.html\nlyra://app/next.html\nlyra://app/missing.html\nabout:blank") == 0
+        assert call("main_frames", "main", "lyra://app/main.html\nlyra://app/next.html\nlyra://app/missing.html") == 0
+        assert call("open", "main", "url=lyra://app/main.html?ignored=1#fragment\nvisible=1\ntitle=Lyra smoke\nwidth=480\nheight=320\nmin_width=240\nmin_height=160\nx=100\ny=100") == 0
+        expect_event("load\tmain\tstarted\nlyra://app/main.html?ignored=1#fragment")
+        expect_event("message\tmain\tlyra://app/main.html?ignored=1#fragment\nready:yes:yes:undefined")
+        expect_event("message\tmain\tlyra://app/main.html?ignored=1#fragment\nsilent playback advanced")
+        assert query("url", "main") == "lyra://app/main.html?ignored=1#fragment"
+        assert query("bounds", "main") == "100 100 480 320"
+        assert query("flags", "main").contains("visible")
+        assert call("title", "main", "Lyra smoke updated") == 0
+        assert call("zoom", "main", "1.25") == 0
+        assert call("bounds", "main", "120 110 520 340") == 0
+        assert query("bounds", "main") == "120 110 520 340"
+        assert call("bounds", "main", "center 520 340") == 0
+        assert call("hide", "main") == 0
+        assert !query("flags", "main").contains("visible")
+        assert call("show", "main") == 0
+        assert call("focus", "main") == 0
+        assert call("minimize", "main") == 0
+        assert call("unminimize", "main") == 0
+        assert call("attention", "main") == 0
+        assert call("progress", "main", "normal 42") == 0
+        assert call("progress", "main", "paused 42") == 0
+        assert call("progress", "main", "none") == 0
+        assert call("eval", "main", r"window.open('https://example.invalid/popup')") == 0
+        expect_event("external\tmain\t\nhttps://example.invalid/popup")
+        assert call("navigate", "main", "lyra://app/child.html") == 0
+        expect_event("external\tmain\t\nlyra://app/child.html")
+        assert call("navigate", "main", "lyra://app/main.html.extra") == 0
+        expect_event("external\tmain\t\nlyra://app/main.html.extra")
+        assert call("navigate", "main", "lyra://user@app/main.html") == 0
+        expect_event("external\tmain\t\nlyra://user@app/main.html")
+        assert call("navigate", "main", "lyra://app:91/main.html") == 0
+        expect_event("external\tmain\t\nlyra://app:91/main.html")
+        assert call("asset", "next.html", "<!doctype html><title>Next</title>") == 0
+        assert call("navigate", "main", "lyra://app/next.html") == 0
+        expect_event("load\tmain\tfinished\nlyra://app/next.html")
+        assert call("back", "main") == 0
+        expect_event("load\tmain\tfinished\nlyra://app/main.html?ignored=1#fragment")
+        assert call("forward", "main") == 0
+        expect_event("load\tmain\tfinished\nlyra://app/next.html")
+        assert call("reload", "main") == 0
+        expect_event("load\tmain\tfinished\nlyra://app/next.html")
+        assert call("free", "main") == 0
+        assert call("navigate", "main", "lyra://app/missing.html") == 0
+        expect_event("load\tmain\tfailed\nlyra://app/missing.html")
+        assert call("close", "main") == 0
+        assert query("url", "main").is_empty()
+        let drain = Vec.filled<u8>(32768, 0)
+        while lyra.Host.pump(0, mut drain) > 0 {}
+        let timer = std.time.Timer.start()
+        scope {
+            let wake = fork { wake_worker() }
+            assert lyra.Host.pump(5000, mut drain) == 0
+            assert timer.elapsed_ms() >= 100 && timer.elapsed_ms() < 3000
+            std.tasks.Task.join_ok(move wake)
+        }
+        std.sys.Stdio.eprintln("READY")
+        expect_event("launch\t\t\n$dir\n--forward\nlyra://play/test\nytmd://play/test", true)
+        expect_event("link\t\t\nlyra://play/test")
+        expect_event("link\t\t\nytmd://play/test")
+        assert call("exit", "") == 0
+        assert lyra.Host.pump(5000, mut drain) == 0
+        std.sys.Stdio.eprintln("PASS")
+    }
+}

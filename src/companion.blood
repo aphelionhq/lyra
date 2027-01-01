@@ -1,0 +1,132 @@
+/// Main-thread boundary for the ytmdesktop v1 companion server.
+namespace lyra
+
+pub const COMPANION_PORT: u16 = 9863
+
+pub struct CompanionSnapshot {
+    pub player: PlayerState
+    pub tokens: Vec<CompanionToken> = []
+    pub enabled: bool = false
+    pub cors: bool = false
+    /// A monotonic deadline (Clock.now in ns); zero means closed.
+    pub pairing_until: u64 = 0
+}
+
+pub enum CompanionRequest {
+    Command { id: u64, command: str, data: std.json.Value },
+    OpenApproval { id: u64, window: str, app_name: str, code: str },
+    CloseApproval { window: str },
+    Playlists { id: u64 },
+    /// Only acknowledge after saving, replacing an earlier appId, and closing the same pairing window.
+    StoreToken { id: u64, deadline: u64, token: CompanionToken },
+    ClearPairing { deadline: u64 },
+    Error { message: Option<str> },
+}
+
+pub enum CompanionReply {
+    Accepted,
+    Rejected,
+    Playlists { items: Vec<Playlist> },
+}
+
+pub enum CompanionEvent {
+    PlaylistCreated { item: Playlist },
+    PlaylistDeleted { id: str },
+}
+
+priv struct CompanionInput {
+    snapshot: CompanionSnapshot
+    replies: Vec<(u64, CompanionReply)> = []
+    events: Vec<CompanionEvent> = []
+    wake: Option<std.sys.Waker> = .None
+    stop: bool = false
+}
+
+pub struct Companion {
+    priv input: std.sync.Shared<std.sync.Mutex<CompanionInput>>
+    priv requests: std.sync.Channel<CompanionRequest>
+}
+
+pub fn Companion.new() -> Companion {
+    Companion {
+        input: std.sync.Shared.new_mutex(CompanionInput { snapshot: CompanionSnapshot { player: PlayerState.empty() } }),
+        requests: std.sync.Channel.new(256),
+    }
+}
+
+/// Publish after a player/config change. Token removals also revoke open realtime connections.
+pub fn Companion.update(c: Companion, move snapshot: CompanionSnapshot) {
+    std.sync.Shared.with_mutex(c.input) { mut input =>
+        input.snapshot = move snapshot
+        if input.wake is .Some(wake) { wake.wake() }
+    }
+}
+
+/// Drain on the main thread after Host.pump, including when it returns no host event.
+pub fn Companion.receive(c: Companion) -> Option<CompanionRequest> {
+    c.requests.try_recv().ok()
+}
+
+pub fn Companion.answer(c: Companion, id: u64, move reply: CompanionReply) {
+    std.sync.Shared.with_mutex(c.input) { mut input =>
+        if input.replies.len() < 256 { input.replies.push((id, move reply)) }
+        if input.wake is .Some(wake) { wake.wake() }
+    }
+}
+
+pub fn Companion.publish(c: Companion, move event: CompanionEvent) {
+    std.sync.Shared.with_mutex(c.input) { mut input =>
+        if input.events.len() == 64 { input.events.clear() }
+        input.events.push(move event)
+        if input.wake is .Some(wake) { wake.wake() }
+    }
+}
+
+pub fn Companion.stop(c: Companion) {
+    std.sync.Shared.with_mutex(c.input) { mut input =>
+        input.stop = true
+        if input.wake is .Some(wake) { wake.wake() }
+    }
+}
+
+/// After the network worker joins.
+pub fn Companion.release(move c: Companion) {
+    let Companion { input, requests } = move c
+    std.sync.Channel.release(move requests)
+    std.sync.Shared.release_mutex_with(move input) { move input =>
+        if move input.wake is .Some(wake) { std.sys.Waker.release(move wake) }
+    }
+}
+
+/// How long new apps can ask for access after the user opens pairing.
+pub const PAIRING_WINDOW: u64 = 300_000_000_000
+
+priv fn companion_send(c: Companion, move request: CompanionRequest) -> bool needs { HostWake } {
+    if c.requests.try_send(move request).is_ok() {
+        HostWake.wake()
+        return true
+    }
+    false
+}
+
+priv fn companion_hash(token: str) -> str {
+    std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(token)))
+}
+
+priv fn companion_auth(tokens: Vec<CompanionToken>, token: str) -> Option<str> {
+    if token.is_empty() { return .None }
+    let hash = std.bytes.of_str(companion_hash(token))
+    let id: Option<str> = .None
+    for item in tokens {
+        if std.crypto.ct_eq(std.bytes.of_str(item.hash), hash) { id = .Some(item.id.clone()) }
+    }
+    id
+}
+
+priv fn companion_state(p: PlayerState) -> str {
+    let video = if p.video_details is .Some(details) {
+        let text = std.json.encode(details)
+        "${text[0..text.len() - 1]},\"metadataFilled\":${std.json.encode(p.has_full_metadata)}}"
+    } else { "null" }
+    "{\"player\":{\"trackState\":${p.track_state},\"videoProgress\":${std.json.encode(p.video_progress)},\"volume\":${p.volume},\"muted\":${std.json.encode(p.muted)},\"adPlaying\":${std.json.encode(p.ad_playing)},\"queue\":${std.json.encode(p.queue)}},\"video\":$video,\"playlistId\":${std.json.encode(p.playlist_id)}}"
+}

@@ -1,0 +1,68 @@
+namespace lyra
+
+test "previous song wins over previous page" {
+    let config = Config.default()
+    assert last_page(config) == .Some(HOME)
+    config.state.last_video_id = "sampleVideo"
+    assert last_page(config) == .Some("https://music.youtube.com/watch?v=sampleVideo")
+    config.state.last_playlist_id = "samplePlaylist"
+    assert last_page(config) == .Some("https://music.youtube.com/watch?v=sampleVideo&list=samplePlaylist")
+    config.state = SavedState.default()
+    config.state.last_url = "https://evil.test/"
+    assert last_page(config).is_none()
+}
+
+test "navigation allows only expected hosts paths and sign-in hops" {
+    for url in [HOME, "https://accounts.youtube.com/", "https://consent.youtube.com/", "https://accounts.google.co.uk/", "https://myaccount.google.cat/", "https://youtube.com/premium", "https://www.youtube.com/signin_prompt"] { assert allowed_navigation(url) }
+    for url in ["https://notaccounts.google.com/", "https://music.youtube.com.evil.test/", "https://youtube.com/premium/", "https://www.youtube.com/watch?v=test", "https://music.youtube.com:8443/", "http://music.youtube.com/", "https://username@music.youtube.com/"] { assert !allowed_navigation(url) }
+    for url in ["https://www.google.com/recaptcha/api2/anchor", "about:blank", "about:srcdoc", HOME] { assert allowed_frame(url) }
+    for url in ["https://googleads.g.doubleclick.net/pagead", "data:text/html,x", "http://www.google.com/"] { assert !allowed_frame(url) }
+    assert allowed_external("https://a.b.ggpht.com/image")
+    assert !allowed_external("https://evilyoutube.com/") && !allowed_external("https://accounts.google.co.uk/")
+    for url in ["https://gds.google.com/web/recoveryoptions", "https://www.google.co.id/accounts/SetSID", "https://www.youtube.com/"] { assert !left_app(true, url) && left_app(false, url) }
+    for url in ["https://evil.test/", "https://google.com.evil.test/", "https://notgoogle.com/", "http://www.google.com/"] { assert left_app(true, url) }
+}
+
+test "player commands validate and normalize arguments" {
+    assert std.json.encode(command_args("setVolume", std.json.Value.from_i64(115))?) == "[\"setVolume\",100]"
+    assert std.json.encode(command_args("setVolume", std.json.Value.from_i64(-2))?) == "[\"setVolume\",0]"
+    let both = std.json.Value.parse("{\"videoId\":\"a-b_C\",\"playlistId\":\"RD1\"}")?
+    assert std.json.encode(command_args("changeVideo", both)?) == "[\"navigate\",{\"watchEndpoint\":{\"videoId\":\"a-b_C\",\"playlistId\":\"RD1\"}}]"
+    let only = std.json.Value.parse("{\"videoId\":\"a-b_C\",\"playlistId\":\"\"}")?
+    assert std.json.encode(command_args("changeVideo", only)?) == "[\"navigate\",{\"watchEndpoint\":{\"videoId\":\"a-b_C\"}}]"
+    for (name, raw) in [("changeVideo", "{}"), ("changeVideo", "{\"videoId\":\"\",\"playlistId\":\"\"}"), ("navigate", "{\"urlEndpoint\":{\"url\":\"https://evil.test/\"}}"), ("navigate", "{\"watchEndpoint\":{\"videoId\":\"not-an-id!\"}}"), ("queueMove", "{\"fromIndex\":-1,\"toIndex\":0}"), ("repeatMode", "\"NEW\""), ("toString", "null")] {
+        let value = std.json.Value.parse(raw)?
+        assert (try command_args(name, value)).is_err()
+    }
+}
+
+test "CSS reads are bounded and survive file replacement" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("lyra-css")?
+        defer dir.close_quiet()
+        let path = dir.join("custom.css")?
+        let missing: Option<str> = try read_css(path)
+        assert missing.is_none()
+        std.sys.Fs.write_atomic(path, std.bytes.of_str("body { color: red; }"))?
+        assert read_css(path)? == "body { color: red; }"
+        std.sys.Fs.write_atomic(path, std.bytes.of_str("body { color: blue; }"))?
+        assert read_css(path)? == "body { color: blue; }"
+        std.sys.Fs.write_atomic(path, Vec.filled(1048577, 32u8))?
+        let oversized: Option<str> = try read_css(path)
+        assert oversized.is_none()
+    }
+}
+
+test "CSS metadata detects an atomic same-size replacement" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("lyra-css-watch")?
+        defer dir.close_quiet()
+        let path = dir.join("custom.css")?
+        std.sys.Fs.write_atomic(path, std.bytes.of_str("body { color: gray; }"))?
+        let before = css_stamp(path)
+        assert before.is_some()
+        std.sys.Fs.write_atomic(path, std.bytes.of_str("body { color: blue; }"))?
+        assert css_stamp(path) != before
+        assert read_css(path)? == "body { color: blue; }"
+    }
+}

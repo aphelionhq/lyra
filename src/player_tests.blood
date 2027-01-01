@@ -1,0 +1,28 @@
+namespace lyra
+
+test "queue maps wrappers and counterparts while keeping unrecognized indices" {
+    let input = std.json.Value.parse("{\"repeatMode\":\"ONE\",\"autoplay\":true,\"selectedItemIndex\":0,\"items\":[         {\"automixPreviewVideoRenderer\":{}},{\"playlistPanelVideoWrapperRenderer\":{         \"primaryRenderer\":{\"playlistPanelVideoRenderer\":{\"videoId\":\"audio_1\",\"selected\":true,         \"title\":{\"runs\":[{\"text\":\"Title\"},{\"text\":\" (feat. A)\"}]},\"shortBylineText\":{\"runs\":[{\"text\":\"Artist\"}]},         \"lengthText\":{\"runs\":[{\"text\":\"3:42\"}]},\"thumbnail\":{\"thumbnails\":[{\"url\":\"https://i.ytimg.com/example.jpg\",\"width\":120,\"height\":90}]}}},         \"counterpart\":[{\"counterpartRenderer\":{\"playlistPanelVideoRenderer\":{\"videoId\":\"video_1\"}}}]}}],         \"automixItems\":[{\"playlistPanelVideoRenderer\":{\"videoId\":\"auto_1\"}}]}")?
+    let .Some(queue) = player_queue(input) else { assert false; return }
+    assert queue.selected_item_index == 1 && queue.repeat_mode == 2 && queue.items[0].is_none()
+    let .Some(item) = queue.items[1] else { assert false; return }
+    assert item.title == "Title (feat. A)" && item.thumbnails[0].width == 120 && item.duration == "3:42"
+    let .Some(others) = item.counterparts else { assert false; return }
+    assert others[0].video_id == "video_1" && others[0].thumbnails.is_empty()
+    let .Some(auto) = queue.automix_items[0] else { assert false; return }
+    assert auto.counterparts.is_none()
+}
+
+test "player maps a podcast and quoted duration" {
+    let input = std.json.Value.parse("{\"author\":\"Example\",\"channelId\":\"UC123\",\"title\":\"Episode\",\"lengthSeconds\":\"781\",\"videoId\":\"ep_2\",\"musicVideoType\":\"MUSIC_VIDEO_TYPE_PODCAST_EPISODE\"}")?
+    let album = std.json.Value.parse("{\"id\":\"MPRE123\",\"text\":\"Series\"}")?
+    let .Some(details) = player_details(input, album, json_str("LIKE")) else { assert false; return }
+    assert details.duration_seconds == 781 && details.video_type == 3 && details.like_status == 2
+    assert details.album_id == .Some("MPRE123") && details.thumbnails.is_empty()
+}
+
+test "repeat store updates do not notify" {
+    let player = PlayerState.empty()
+    assert player_apply_store(mut player, .None, .Null, .Some(90), false, true)
+    assert !player_apply_store(mut player, .None, .Null, .None, false, true)
+    assert player.volume == 90
+}
