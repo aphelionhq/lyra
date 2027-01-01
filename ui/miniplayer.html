@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Control playback and see the current queue in Lyra">
+  <title>Lyra Miniplayer</title>
+  <link rel="stylesheet" href="app.css">
+  <link rel="stylesheet" href="miniplayer.css">
+  <script src="miniplayer.js" defer></script>
+</head>
+<body>
+  <header data-tauri-drag-region><span data-tauri-drag-region>Lyra Miniplayer</span><button id="close" type="button" aria-label="Close miniplayer">×</button></header>
+  <main>
+    <div class="dial">
+      <svg class="ring" viewBox="0 0 128 128" aria-hidden="true">
+        <circle class="ring-ticks" cx="64" cy="64" r="61" pathLength="120" stroke-dasharray=".5 1.5"/>
+        <circle class="ring-track" cx="64" cy="64" r="56"/>
+        <circle id="progress-ring" cx="64" cy="64" r="56" pathLength="100" stroke-dasharray="0 100" transform="rotate(-90 64 64)"/>
+      </svg>
+      <div class="record"><img id="cover-placeholder" src="lyra.svg" alt=""><img id="cover" src="lyra.svg" alt="" referrerpolicy="no-referrer" hidden></div>
+    </div>
+    <div class="track">
+      <h1 class="marquee"><span id="title">Nothing playing</span></h1>
+      <p class="muted marquee"><span id="artist">Choose a track in YouTube Music</span></p>
+    </div>
+    <div class="scrubber">
+      <label class="sr-only" for="seek">Seek</label>
+      <div class="ruler"><input id="seek" type="range" min="0" max="0" step="1" value="0" disabled><span class="ticks" aria-hidden="true"></span></div>
+      <output id="elapsed" for="seek">0:00</output><span id="duration" class="muted">0:00</span>
+    </div>
+    <div class="transport" aria-label="Playback controls">
+      <button data-command="toggleDislike" aria-label="Dislike" aria-pressed="false" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 4H4v10h4m0-10h10l2 2-1 7-2 1h-4l1 5-2 1-4-6z"/></svg></button>
+      <button data-command="previous" aria-label="Previous track" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5v14m14-14L8 12l11 7z"/></svg></button>
+      <button id="play" data-command="playPause" aria-label="Play" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path id="play-glyph" d="M9 5l11 7-11 7z"/></svg></button>
+      <button data-command="next" aria-label="Next track" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 5v14M5 5l11 7-11 7z"/></svg></button>
+      <button data-command="toggleLike" aria-label="Like" aria-pressed="false" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 20H4V10h4m0 10h10l2-2-1-7-2-1h-4l1-5-2-1-4 6z"/></svg></button>
+    </div>
+    <div class="mix">
+      <button id="mute" data-command="toggleMute" aria-label="Mute" aria-pressed="false" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9h4l5-4v14l-5-4H4zM16 9a4 4 0 0 1 0 6"/></svg></button>
+      <label class="sr-only" for="volume">Volume</label>
+      <div class="ruler"><input id="volume" type="range" min="0" max="100" step="1" value="0" disabled><span class="ticks" aria-hidden="true"></span></div>
+      <button id="shuffle" data-command="shuffle" aria-label="Shuffle" aria-pressed="false" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h3l9 12h4m-3-3 3 3-3 3M4 18h3l3-4m3-4 3-4h4m-3-3 3 3-3 3"/></svg></button>
+      <button id="repeat" data-command="cycleRepeatMode" aria-label="Cycle repeat: off" aria-pressed="false" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12V8a2 2 0 0 1 2-2h15m-3-3 3 3-3 3m4 3v4a2 2 0 0 1-2 2H4m3-3-3 3 3 3"/></svg><span id="repeat-one" hidden>1</span></button>
+    </div>
+    <p id="error" role="status"></p>
+    <details id="queue"><summary>Queue <span id="queue-count" class="muted"></span></summary><p id="queue-message" class="muted">The queue is empty</p><ol id="queue-items"></ol></details>
+  </main>
+</body>
+</html>
