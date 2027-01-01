@@ -31,7 +31,7 @@ Package {
         windows: Link {
             c_sources: ["native/host_win.cpp"]
             // MSVC STL 14.52 requires Clang 22. Drop the override when the runner upgrades.
-            c_flags: ["-std=c++17", "-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH", "-D_CRT_SECURE_NO_WARNINGS"]
+            c_flags: ["-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH", "-D_CRT_SECURE_NO_WARNINGS"]
             include_dirs: ["native/webview2/include"]
             lib_dirs: ["native/webview2/lib"]
             libs: ["WebView2LoaderStatic", "advapi32", "comdlg32", "gdi32", "ole32", "oleaut32", "shell32", "shlwapi", "shcore", "user32", "version"]
