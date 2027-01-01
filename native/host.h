@@ -82,6 +82,8 @@ uint64_t lyra_host_query(const uint8_t *name, size_t name_len, const uint8_t *ta
  * free      label  drops cached earlier pages where the WebView keeps them
  * progress  label  "none", "normal 42" or "paused 42" on the dock or taskbar
  * tray      -      "style=0|1|2\n" then one "id\ttext\tenabled" line per item, "-" is a separator
+ *                  The glyph comes from tray_icon.h: black for style 2, white for style 1, style 0 follows
+ *                  the theme (black on light). macOS tints it itself. Every call applies the style again
  * appmenu   -      macOS only: "menu\ttitle", then "id\ttext\tshortcut" lines. Standard items: "role\tname"
  * shortcut  id     Electron accelerator, such as "CommandOrControl+Shift+K". LYRA_FAILED when refused
  * shortcut_clear   removes every global shortcut

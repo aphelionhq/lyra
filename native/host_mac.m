@@ -1,4 +1,5 @@
 #import "host.h"
+#include "tray_icon.h"
 #import <AppKit/AppKit.h>
 #import <Carbon/Carbon.h>
 #import <Security/Security.h>
@@ -596,17 +597,13 @@ static int32_t tray(NSString *payload) {
         button.action = @selector(trayClick:);
         button.toolTip = @"Lyra";
         [button sendActionOn:NSEventMaskLeftMouseUp | NSEventMaskRightMouseUp];
-        // Match Rust: all three styles are system-tinted on macOS.
-        NSImage *image = [NSImage imageWithSize:NSMakeSize(19, 19) flipped:NO drawingHandler:^BOOL(NSRect rect) {
-            [NSColor.blackColor set];
-            NSBezierPath *ring = [NSBezierPath bezierPathWithOvalInRect:NSInsetRect(rect, 2, 2)];
-            ring.lineWidth = 1.5;
-            [ring stroke];
-            NSBezierPath *play = [NSBezierPath bezierPath];
-            [play moveToPoint:NSMakePoint(7, 6)]; [play lineToPoint:NSMakePoint(13, 9.5)];
-            [play lineToPoint:NSMakePoint(7, 13)]; [play closePath]; [play fill];
-            return YES;
-        }];
+        // macOS tints the glyph itself, so all three styles look the same here.
+        NSBitmapImageRep *pixels = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL pixelsWide:LYRA_TRAY_SIZE pixelsHigh:LYRA_TRAY_SIZE
+            bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace
+            bitmapFormat:NSBitmapFormatAlphaNonpremultiplied bytesPerRow:LYRA_TRAY_SIZE * 4 bitsPerPixel:32];
+        lyra_tray_pixels(0, pixels.bitmapData);
+        NSImage *image = [[NSImage alloc] initWithSize:NSMakeSize(18, 18)];
+        [image addRepresentation:pixels];
         image.template = YES;
         button.image = image;
     }

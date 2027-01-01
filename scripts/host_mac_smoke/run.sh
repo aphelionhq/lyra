@@ -9,7 +9,7 @@ trap 'if [[ -n $pid ]]; then kill "$pid" 2>/dev/null || true; fi' EXIT
 printf 'Smoke files: %s\n' "$work"
 cd "$work"
 mkdir native
-cp "$root/native/host"{.h,_mac.m} native/
+cp "$root/native/"{host.h,host_mac.m,tray_icon.h} native/
 cp "$root/src/host.blood" "$root/scripts/host_mac_smoke/main.blood" .
 cat > package.blood <<'PACKAGE'
 Package {
