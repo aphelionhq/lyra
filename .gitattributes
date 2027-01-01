@@ -1,0 +1,4 @@
+# Blood is not in GitHub Linguist's language registry yet.
+*.blood linguist-language=Blood linguist-detectable
+native/*.h linguist-language=C
+native/host_mac.m linguist-language=Objective-C

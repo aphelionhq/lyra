@@ -112,6 +112,8 @@ blood run
 
 Blood is pre-alpha and changes often, so `package.blood` pins the version.
 
+GitHub’s Languages chart omits `.blood` files until [Linguist](https://github.com/github-linguist/linguist) recognizes Blood. The [app logic](src/) is written in Blood. The [native hosts](native/) use C, Objective-C and C++.
+
 The repository uses SHA-256 object names, so you need Git 2.29 or later.
 
 Settings and environment variables: [Project structure](docs/architectures/02.STRUCTURE-PROJECT.md).
