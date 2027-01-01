@@ -68,7 +68,7 @@ Download the file for your system from [Releases](https://github.com/aphelionhq/
 
 The builds are not signed yet, so macOS and Windows warn on first start. [How to open them](docs/architectures/04.RELEASE.md#unsigned-builds).
 
-**Sign in:** choose "Sign In to YouTube Music" in the app menu or the tray. Passkeys do not work yet, so use your password.
+**Sign in:** choose "Sign In to YouTube Music" in the app menu or the tray. Use your password: passkeys do not work in Lyra yet.
 
 **Control from a terminal** while Lyra runs:
 

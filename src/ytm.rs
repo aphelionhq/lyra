@@ -33,6 +33,7 @@ const HOOK: &str = include_str!("../inject/hook.js");
 const ADBLOCK: &str = include_str!("../inject/adblock.js");
 const REMOTE: &str = include_str!("../inject/remote.js");
 const EXTRAS: &str = include_str!("../inject/extras.js");
+const SIGN_IN: &str = include_str!("../inject/signin.js");
 const GOOGLE_DOMAINS: &str = "\
 google.com google.ad google.ae google.com.af google.com.ag google.al google.am google.co.ao google.com.ar google.as google.at \
 google.com.au google.az google.ba google.com.bd google.be google.bf google.bg google.com.bh google.bi google.bj google.com.bn \
@@ -159,6 +160,7 @@ pub fn create_window(app: &AppHandle) -> Result<WebviewWindow> {
         .devtools(config.developer.enable_dev_tools)
         .on_permission_request(|_, _| PermissionResponse::Deny)
         .on_download(|_, _| false)
+        .initialization_script(SIGN_IN)
         .initialization_script(format!("{HOOK}\n{ADBLOCK}\n{REMOTE}\n{EXTRAS}\nstart({pause_url}, {block_ads});\n}})();"))
         // This also runs for iframes, and cannot tell them apart. Main frame pages outside
         // the allowlist are caught in on_page_load.
