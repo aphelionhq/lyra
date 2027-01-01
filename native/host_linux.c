@@ -21,14 +21,13 @@ typedef struct {
     char *label;
     GtkWidget *window;
     WebKitWebView *view;
-    gchar **frames;
     gboolean load_failed;
 } LyraWindow;
 
 typedef struct { char *id; unsigned mods; KeyCode key; } Hotkey;
 static GApplication *app;
 static WebKitWebContext *context;
-static GHashTable *windows, *assets, *scripts, *rules;
+static GHashTable *windows, *assets, *scripts, *rules, *main_rules;
 static GQueue events = G_QUEUE_INIT;
 static gint awakened;
 static gboolean exiting;
@@ -52,37 +51,48 @@ static gboolean is_link(const char *uri) {
     return g_ascii_strncasecmp(uri, "lyra://", 7) == 0 || g_ascii_strncasecmp(uri, "ytmd://", 7) == 0;
 }
 
-/* Match the parsed authority, not a substring of the URL. Only a literal '*' at
- * the start of a rule's hostname matches subdomains. Paths use serialized prefixes. */
-static gboolean allowed(gchar **frames, const char *uri) {
-    if (!frames || !uri || strpbrk(uri, "\r\n\t\\")) return FALSE;
-    g_autoptr(GUri) u = g_uri_parse(uri, G_URI_FLAGS_ENCODED, NULL);
-    if (!u || g_uri_get_userinfo(u)) return FALSE;
-    const char *host = g_uri_get_host(u);
+static gboolean about(const char *uri) {
+    return !strcmp(uri, "about:blank") || !strcmp(uri, "about:srcdoc");
+}
+static GUri *parse_page(const char *uri) {
+    if (!uri || strpbrk(uri, "\r\n\t \\")) return NULL;
+    GUri *u = g_uri_parse(uri, G_URI_FLAGS_ENCODED, NULL);
+    if (u && (!*text(g_uri_get_host(u)) || g_uri_get_userinfo(u) || g_uri_get_port(u) != -1))
+        g_clear_pointer(&u, g_uri_unref);
+    return u;
+}
+static gboolean matches(gchar **frames, const char *uri) {
+    if (!uri) return FALSE;
+    g_autoptr(GUri) u = parse_page(uri);
+    if (!frames) return u && !g_ascii_strcasecmp(g_uri_get_scheme(u), "lyra") && !g_ascii_strcasecmp(g_uri_get_host(u), "app");
     for (gchar **f = frames; *f; ++f) {
-        if (!**f) continue;
-        if (!host) {
-            if ((!strcmp(uri, "about:blank") || !strcmp(uri, "about:srcdoc")) && !strcmp(*f, uri)) return TRUE;
-            continue;
-        }
-        g_autoptr(GUri) r = g_uri_parse(*f, G_URI_FLAGS_ENCODED, NULL);
-        if (!r || g_uri_get_userinfo(r) || g_ascii_strcasecmp(g_uri_get_scheme(u), g_uri_get_scheme(r)) ||
-            g_uri_get_port(u) != g_uri_get_port(r)) continue;
-        const char *domain = g_uri_get_host(r);
-        if (!domain || !*domain) continue;
+        if (about(*f)) { if (!strcmp(uri, *f)) return TRUE; continue; }
+        g_autoptr(GUri) r = parse_page(*f);
+        if (!u || !r || g_ascii_strcasecmp(g_uri_get_scheme(u), g_uri_get_scheme(r))) continue;
+        const char *host = g_uri_get_host(u), *domain = g_uri_get_host(r);
         if (g_str_has_prefix(domain, "*.")) {
             size_t hn = strlen(host), dn = strlen(domain + 2);
-            if (!(hn == dn && !g_ascii_strcasecmp(host, domain + 2)) &&
+            if (g_ascii_strcasecmp(host, domain + 2) &&
                 !(hn > dn + 1 && host[hn - dn - 1] == '.' && !g_ascii_strcasecmp(host + hn - dn, domain + 2))) continue;
         } else if (g_ascii_strcasecmp(host, domain)) continue;
-        const char *path = g_uri_get_path(u);
-        g_autofree char *suffix = g_strconcat(*path ? path : "/", g_uri_get_query(u) ? "?" : "",
-            text(g_uri_get_query(u)), g_uri_get_fragment(u) ? "#" : "", text(g_uri_get_fragment(u)), NULL);
-        const char *prefix = strstr(*f, "://");
-        if (prefix) prefix = strpbrk(prefix + 3, "/?#");
-        if (!prefix || g_str_has_prefix(suffix, prefix)) return TRUE;
+        const char *path = g_uri_get_path(u), *rule = g_uri_get_path(r);
+        if (!*path) path = "/";
+        if (!*rule) rule = "/";
+        if (g_str_has_suffix(rule, "/") ? g_str_has_prefix(path, rule) : !strcmp(path, rule)) return TRUE;
     }
     return FALSE;
+}
+static gboolean allowed(const char *label, const char *uri, gboolean main) {
+    gchar **extra = main ? g_hash_table_lookup(main_rules, label) : NULL;
+    return matches(g_hash_table_lookup(rules, label), uri) && (!extra || matches(extra, uri));
+}
+static gboolean valid_rule(const char *line) {
+    if (about(line)) return TRUE;
+    g_autoptr(GUri) u = parse_page(line);
+    if (!u) return FALSE;
+    const char *host = g_uri_get_host(u);
+    if (g_str_has_prefix(host, "*.")) host += 2;
+    return *host && !strchr(host, '*');
 }
 
 static const char *asset_type(const char *path) {
@@ -124,7 +134,7 @@ static void post_message(WebKitUserContentManager *manager, WebKitJavascriptResu
     const char *data = g_bytes_get_data(body, &len);
     if (!len || len > MESSAGE_LIMIT || memchr(data, 0, len)) return;
     const char *uri = webkit_web_view_get_uri(w->view);
-    if (!allowed(w->frames, uri)) return;
+    if (!allowed(w->label, uri, TRUE)) return;
     g_autofree char *message = g_strndup(data, len);
     event("message", w->label, uri, message);
 }
@@ -133,6 +143,13 @@ static gboolean policy(WebKitWebView *view, WebKitPolicyDecision *decision, WebK
     (void)view;
     if (type == WEBKIT_POLICY_DECISION_TYPE_RESPONSE) {
         WebKitResponsePolicyDecision *r = WEBKIT_RESPONSE_POLICY_DECISION(decision);
+        const char *uri = webkit_uri_request_get_uri(webkit_response_policy_decision_get_request(r));
+        gboolean main = webkit_response_policy_decision_is_main_frame_main_resource(r);
+        if (main && !allowed(w->label, uri, TRUE)) {
+            event("external", w->label, "", uri);
+            webkit_policy_decision_ignore(decision);
+            return TRUE;
+        }
         if (!webkit_response_policy_decision_is_mime_type_supported(r)) {
             webkit_policy_decision_ignore(decision);
             return TRUE;
@@ -141,7 +158,7 @@ static gboolean policy(WebKitWebView *view, WebKitPolicyDecision *decision, WebK
     }
     WebKitNavigationAction *action = webkit_navigation_policy_decision_get_navigation_action(WEBKIT_NAVIGATION_POLICY_DECISION(decision));
     const char *uri = webkit_uri_request_get_uri(webkit_navigation_action_get_request(action));
-    if (type == WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION && allowed(w->frames, uri)) return FALSE;
+    if (type == WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION && allowed(w->label, uri, FALSE)) return FALSE;
     webkit_policy_decision_ignore(decision);
     /* WebKitGTK 4.1 does not identify the target frame in this policy signal.
      * Never surface an unattributed subframe refusal as an external main navigation. */
@@ -186,7 +203,6 @@ static gboolean window_moved(GtkWidget *widget, GdkEvent *e, LyraWindow *w) {
 }
 static void window_free(LyraWindow *w) {
     gtk_widget_destroy(w->window);
-    g_strfreev(w->frames);
     g_free(w->label);
     g_free(w);
 }
@@ -214,14 +230,11 @@ static void user_script(WebKitUserContentManager *m, const char *code, const cha
 
 static int open_window(const char *label, const char *payload) {
     if (!*label || strpbrk(label, "\r\n\t") || g_hash_table_contains(windows, label)) return LYRA_FAILED;
-    const char *allow = g_hash_table_lookup(rules, label);
-    g_auto(GStrv) frames = g_strsplit(text(allow), "\n", -1);
     g_auto(GStrv) opts = g_strsplit(payload, "\n", -1);
     const char *uri = field(opts, "url", "");
-    if (!allowed(frames, uri)) return LYRA_FAILED;
+    if (!allowed(label, uri, TRUE)) return LYRA_FAILED;
     LyraWindow *w = g_new0(LyraWindow, 1);
     w->label = g_strdup(label);
-    w->frames = g_steal_pointer(&frames);
     w->window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     g_autoptr(WebKitUserContentManager) m = webkit_user_content_manager_new();
     /* Unlike the default world's handler, this native handler is not visible to pages
@@ -405,7 +418,8 @@ int32_t lyra_host_init(const uint8_t *dir, size_t dn, const uint8_t *args, size_
     windows = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, (GDestroyNotify)window_free);
     assets = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, (GDestroyNotify)g_bytes_unref);
     scripts = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
-    rules = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+    rules = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, (GDestroyNotify)g_strfreev);
+    main_rules = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, (GDestroyNotify)g_strfreev);
     hotkeys = g_ptr_array_new_with_free_func((GDestroyNotify)key_free);
     GdkDisplay *display = gdk_display_get_default();
     if (GDK_IS_X11_DISPLAY(display)) {
@@ -528,9 +542,14 @@ int32_t lyra_host_call(const uint8_t *op, size_t on, const uint8_t *target, size
     }
     if (pn && (memchr(payload, 0, pn) || !g_utf8_validate((const char *)payload, pn, NULL))) return LYRA_FAILED;
     g_autofree char *value = g_strndup(pn ? (const char *)payload : "", pn);
-    if (OP("script") || OP("frames")) {
+    if (OP("frames") || OP("main_frames")) {
+        if (!*id || strpbrk(id, "\r\n\t")) return LYRA_FAILED;
+        g_auto(GStrv) list = g_strsplit(value, "\n", -1);
+        for (char **line = list; *line; ++line) if (**line && !valid_rule(*line)) return LYRA_FAILED;
+        g_hash_table_replace(OP("frames") ? rules : main_rules, g_strdup(id), g_steal_pointer(&list));
+    } else if (OP("script")) {
         if (g_hash_table_contains(windows, id)) return LYRA_FAILED;
-        g_hash_table_replace(OP("script") ? scripts : rules, g_strdup(id), g_strdup(value));
+        g_hash_table_replace(scripts, g_strdup(id), g_strdup(value));
     } else if (OP("open")) return open_window(id, value);
     else if (OP("exit")) { exiting = TRUE; g_hash_table_remove_all(windows); }
     else if (OP("tray")) return set_tray(value);
@@ -587,7 +606,7 @@ int32_t lyra_host_call(const uint8_t *op, size_t on, const uint8_t *target, size
         else if (OP("attention")) gtk_window_set_urgency_hint(win, TRUE);
         else if (OP("free")) return LYRA_UNSUPPORTED;
         else if (OP("navigate")) {
-            if (!allowed(w->frames, value)) { event("external", id, "", value); return LYRA_FAILED; }
+            if (!allowed(id, value, TRUE)) { event("external", id, "", value); return LYRA_FAILED; }
             webkit_web_view_load_uri(w->view, value);
         } else if (OP("eval")) webkit_web_view_evaluate_javascript(w->view, value, pn, NULL, NULL, NULL, NULL, NULL);
         else if (OP("zoom")) {
