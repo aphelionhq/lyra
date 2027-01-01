@@ -62,10 +62,14 @@ test "Discord payload tracks playback and upstream assets" {
 
 @target(os = "macos", os = "linux")
 test "Discord fake socket handles PING and READY and sends activity clear" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, DiscordPipe } {
+        let poll = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poll) ?? () }
         let (client, server) = std.sys.Unix.pair_nonblocking()?
-        defer std.sys.Net.close_quiet(move client)
-        defer std.sys.Net.close_quiet(move server)
+        let client = DiscordStream.Socket(move client)
+        defer discord_close(move client, mut poll)
+        let server = DiscordStream.Socket(move server)
+        defer discord_close(move server, mut poll)
         let unread = std.bytes.Bytes.new()
         discord_send(server, 3, "ping")?
         discord_send(server, 1, "{\"evt\":\"READY\"}")?
