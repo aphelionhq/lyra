@@ -1,5 +1,5 @@
 namespace lyra
 
 test "player state uses the JSON names of the companion API" {
-    assert std.json.encode(PlayerState.empty()) == "{\"videoDetails\":null,\"playlistId\":null,\"trackState\":-1,\"queue\":null,\"videoProgress\":0,\"volume\":0,\"muted\":false,\"adPlaying\":false,\"hasFullMetadata\":false}"
+    assert std.json.encode(PlayerState.empty()) == "{\"videoDetails\":null,\"playlistId\":null,\"trackState\":-1,\"queue\":null,\"videoProgress\":0.0,\"volume\":0,\"muted\":false,\"adPlaying\":false,\"hasFullMetadata\":false}"
 }
