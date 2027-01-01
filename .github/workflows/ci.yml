@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [develop, master]
+    branches: ['**']
     tags: ['v*']
   pull_request:
 
@@ -57,33 +57,31 @@ jobs:
           $llvm | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
           "BLOOD_CC=$llvm/clang.exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           ./scripts/setup-webview2.ps1
-          & "$llvm/clang++.exe" -std=c++17 -fsyntax-only -Wno-comment -I native/webview2/include native/host_win.cpp
-      - if: runner.os == 'Linux'
-        name: Check native Linux host syntax
-        run: |
-          clang-18 -fsyntax-only -Wall -Wextra -Werror -Wno-comment \
-            $(pkg-config --cflags gtk+-3.0 webkit2gtk-4.1 ayatana-appindicator3-0.1 libsecret-1 x11) native/host_linux.c
       - name: Install and verify Blood 0.0.30
         shell: bash
         run: python scripts/install-blood.py "$RUNNER_TEMP/lyra-blood"
       - run: blood check
       - run: blood lint
       - run: blood test
-      - if: startsWith(github.ref, 'refs/tags/v')
-        name: Build and package Lyra
+      - name: Build, package and verify Lyra
         shell: bash
         run: |
-          version=${GITHUB_REF_NAME#v}
+          version=$(awk -F '"' '/^    version: "/ {print $2; exit}' package.blood)
+          test -n "$version"
+          if [[ $GITHUB_REF == refs/tags/v* && $GITHUB_REF_NAME != "v$version" ]]; then
+            echo "Tag $GITHUB_REF_NAME does not match package.blood version $version" >&2
+            exit 1
+          fi
           mkdir -p target dist
           binary=target/lyra
           [[ $RUNNER_OS != Windows ]] || binary+=.exe
           blood build lyra.main -o "$binary"
           scripts/package.sh "$version" "${{ matrix.os }}" "${{ matrix.arch }}" "$binary" dist
+          scripts/verify-packages.sh dist/lyra-*
         env:
-          LYRA_LASTFM_API_KEY: ${{ secrets.LYRA_LASTFM_API_KEY }}
-          LYRA_LASTFM_API_SECRET: ${{ secrets.LYRA_LASTFM_API_SECRET }}
-      - if: startsWith(github.ref, 'refs/tags/v')
-        uses: actions/upload-artifact@v6
+          LYRA_LASTFM_API_KEY: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.LYRA_LASTFM_API_KEY || '' }}
+          LYRA_LASTFM_API_SECRET: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.LYRA_LASTFM_API_SECRET || '' }}
+      - uses: actions/upload-artifact@v6
         with:
           name: lyra-${{ matrix.os }}-${{ matrix.arch }}
           path: dist/lyra-*

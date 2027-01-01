@@ -2,6 +2,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include "host.h"
+#include "tray_icon.h"
 #include <windows.h>
 #include <commdlg.h>
 #include <shellapi.h>
@@ -38,7 +39,6 @@ static constexpr UINT tray_message = WM_APP + 1;
 
 struct Window {
     string label;
-    std::vector<wstring> frames;
     HWND hwnd = nullptr;
     ComPtr<ICoreWebView2Controller> controller;
     ComPtr<ICoreWebView2> view;
@@ -50,7 +50,8 @@ struct Window {
     ~Window() { if (controller) controller->Close(); if (hwnd) DestroyWindow(hwnd); }
 };
 static std::unordered_map<string, std::shared_ptr<Window>> windows;
-static std::unordered_map<string, string> assets, scripts, rules;
+static std::unordered_map<string, string> assets, scripts;
+static std::unordered_map<string, std::vector<wstring>> rules, main_rules;
 static std::unordered_map<int, string> shortcuts;
 static std::deque<string> events;
 static HWND receiver;
@@ -60,6 +61,7 @@ static wstring exe, webview_version;
 static ComPtr<ICoreWebView2Environment> environment;
 static HMENU tray_menu;
 static HICON icon;
+static HICON tray_icon;
 static std::vector<string> tray_items;
 static UINT taskbar_created;
 
@@ -93,8 +95,10 @@ static std::vector<string> split(const string &s, char sep) {
         start = end + 1;
     }
 }
-static void links(const string &args) {
-    for (const auto &arg : split(args, '\n'))
+static void links(const string &args, bool first = false) {
+    auto list = split(args, '\n');
+    if (first && std::find(list.begin(), list.end(), "--lyra-native-restart") != list.end()) return;
+    for (const auto &arg : list)
         if (!_strnicmp(arg.c_str(), "lyra://", 7) || !_strnicmp(arg.c_str(), "ytmd://", 7)) event("link", {}, {}, arg);
 }
 static string theme() {
@@ -104,25 +108,33 @@ static string theme() {
     return light ? "light" : "dark";
 }
 
-/* WebView2 provides serialized URIs. Split authority and suffix before matching.
- * Exact hosts and wildcard suffixes are bounded by dot and authority delimiters. */
-struct Uri { wstring scheme, host, suffix; };
+struct Uri { wstring scheme, host, path; };
 static Uri parse_uri(const wstring &s) {
     auto scheme = s.find(L"://");
-    if (scheme == wstring::npos || s.find_first_of(L"\\\r\n\t ") != wstring::npos) return {};
+    if (!scheme || scheme == wstring::npos || s.find_first_of(L"\\\r\n\t ") != wstring::npos) return {};
+    if (!((s[0] >= L'a' && s[0] <= L'z') || (s[0] >= L'A' && s[0] <= L'Z')) ||
+        s.substr(0, scheme).find_first_not_of(L"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+.-") != wstring::npos) return {};
+    for (auto i = s.find(L'%'); i != wstring::npos; i = s.find(L'%', i + 3))
+        if (i + 2 >= s.size() || !iswxdigit(s[i + 1]) || !iswxdigit(s[i + 2])) return {};
     auto start = scheme + 3, end = s.find_first_of(L"/?#", start);
-    wstring host = s.substr(start, end == wstring::npos ? end : end - start);
-    if (host.empty() || host.find_first_of(L"@%") != wstring::npos) return {};
-    return {s.substr(0, scheme), host, end == wstring::npos ? L"/" : (s[end] == L'/' ? L"" : L"/") + s.substr(end)};
+    auto host = s.substr(start, end == wstring::npos ? end : end - start);
+    if (host.empty() || host.find_first_of(L"@%:") != wstring::npos) return {};
+    return {s.substr(0, scheme), host, end == wstring::npos || s[end] != L'/' ? L"/" : s.substr(end, s.find_first_of(L"?#", end) - end)};
 }
-static bool allowed(const Window &w, const wstring &url) {
-    if (url == L"about:blank" || url == L"about:srcdoc")
-        return std::find(w.frames.begin(), w.frames.end(), url) != w.frames.end();
-    Uri u = parse_uri(url);
+static bool about(const wstring &s) { return s == L"about:blank" || s == L"about:srcdoc"; }
+static bool valid_rule(const wstring &s) {
+    if (about(s)) return true;
+    auto host = parse_uri(s).host;
+    if (host.rfind(L"*.", 0) == 0) host.erase(0, 2);
+    return !host.empty() && host.find(L'*') == wstring::npos;
+}
+static bool matches(const std::vector<wstring> &list, const wstring &url, const Uri &u) {
+    if (about(url)) return std::find(list.begin(), list.end(), url) != list.end();
     if (u.host.empty()) return false;
-    for (const auto &rule : w.frames) {
+    for (const auto &rule : list) {
         Uri r = parse_uri(rule);
-        if (r.host.empty() || _wcsicmp(u.scheme.c_str(), r.scheme.c_str()) || u.suffix.rfind(r.suffix, 0) != 0) continue;
+        if (r.host.empty() || _wcsicmp(u.scheme.c_str(), r.scheme.c_str())) continue;
+        if (r.path.back() == L'/' ? u.path.rfind(r.path, 0) != 0 : u.path != r.path) continue;
         if (r.host.rfind(L"*.", 0) == 0) {
             wstring domain = r.host.substr(1);
             if (!_wcsicmp(u.host.c_str(), domain.c_str() + 1) ||
@@ -130,6 +142,13 @@ static bool allowed(const Window &w, const wstring &url) {
         } else if (!_wcsicmp(u.host.c_str(), r.host.c_str())) return true;
     }
     return false;
+}
+static bool allowed(const string &label, const wstring &url, bool main) {
+    auto u = parse_uri(url);
+    auto base = rules.find(label);
+    auto extra = main_rules.find(label);
+    return (base == rules.end() ? !_wcsicmp(u.scheme.c_str(), L"lyra") && !_wcsicmp(u.host.c_str(), L"app")
+        : matches(base->second, url, u)) && (!main || extra == main_rules.end() || matches(extra->second, url, u));
 }
 static const wchar_t *mime(const string &path) {
     const auto ext = path.find_last_of('.');
@@ -150,7 +169,7 @@ static HRESULT asset_request(ICoreWebView2WebResourceRequestedEventArgs *args) {
     request->get_Method(&m);
     Uri uri = parse_uri(take(p));
     wstring method = take(m);
-    string path = uri.suffix.empty() ? "" : utf8(uri.suffix.substr(1, uri.suffix.find_first_of(L"?#") - 1));
+    string path = uri.path.empty() ? "" : utf8(uri.path.substr(1));
     auto item = uri.scheme == L"lyra" && !_wcsicmp(uri.host.c_str(), L"app") && method == L"GET" ? assets.find(path) : assets.end();
     ComPtr<IStream> stream;
     if (item != assets.end()) {
@@ -172,16 +191,43 @@ static void resize(Window &w) {
 static UINT dpi(HWND hwnd) { UINT value = GetDpiForWindow(hwnd); return value ? value : 96; }
 static int px(HWND hwnd, int n) { return MulDiv(n, dpi(hwnd), 96); }
 static int dp(HWND hwnd, int n) { return MulDiv(n, 96, dpi(hwnd)); }
-static bool add_tray() {
+static HICON make_tray_icon(bool white) {
+    uint8_t rgba[LYRA_TRAY_SIZE * LYRA_TRAY_SIZE * 4];
+    lyra_tray_pixels(white ? 255 : 0, rgba);
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = LYRA_TRAY_SIZE;
+    bmi.bmiHeader.biHeight = -LYRA_TRAY_SIZE;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    void *bits = nullptr;
+    HBITMAP color = CreateDIBSection(nullptr, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    uint8_t mask_bits[LYRA_TRAY_SIZE * ((LYRA_TRAY_SIZE + 15) / 16) * 2]{};
+    HBITMAP mask = CreateBitmap(LYRA_TRAY_SIZE, LYRA_TRAY_SIZE, 1, 1, mask_bits);
+    HICON result = nullptr;
+    if (color && mask) {
+        auto *dest = static_cast<uint8_t *>(bits);
+        for (size_t i = 0; i < sizeof(rgba); i += 4) {
+            dest[i] = dest[i + 1] = dest[i + 2] = white ? rgba[i + 3] : 0;
+            dest[i + 3] = rgba[i + 3];
+        }
+        ICONINFO info{TRUE, 0, 0, mask, color};
+        result = CreateIconIndirect(&info);
+    }
+    if (mask) DeleteObject(mask);
+    if (color) DeleteObject(color);
+    return result;
+}
+static bool set_tray_icon(DWORD action, HICON glyph) {
     NOTIFYICONDATAW data{};
     data.cbSize = sizeof(data);
     data.hWnd = receiver;
     data.uID = 1;
     data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     data.uCallbackMessage = tray_message;
-    data.hIcon = icon;
+    data.hIcon = glyph;
     wcscpy_s(data.szTip, L"Lyra");
-    return Shell_NotifyIconW(NIM_ADD, &data) != FALSE;
+    return Shell_NotifyIconW(action, &data) != FALSE;
 }
 static LRESULT CALLBACK wndproc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
     if (message == WM_NCCREATE)
@@ -230,7 +276,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
             }
             return 0;
         }
-        if (message == taskbar_created && tray_menu) add_tray();
+        if (message == taskbar_created && tray_menu) set_tray_icon(NIM_ADD, tray_icon);
         if (message == WM_SETTINGCHANGE || message == WM_THEMECHANGED) event("theme", {}, theme());
         if (message == WM_CLOSE || (message == WM_ENDSESSION && wp)) { event("quit"); return 0; }
     }
@@ -248,7 +294,7 @@ static bool install_policy(Window &w) {
         LPWSTR p = nullptr;
         a->get_Uri(&p);
         auto url = take(p);
-        if (!allowed(w, url)) { event("external", w.label, {}, utf8(url)); return a->put_Cancel(TRUE); }
+        if (!allowed(w.label, url, true)) { event("external", w.label, {}, utf8(url)); return a->put_Cancel(TRUE); }
         w.url = url;
         w.navigating = true;
         event("load", w.label, "started", utf8(url));
@@ -257,7 +303,7 @@ static bool install_policy(Window &w) {
     SUCCEEDED(v->add_FrameNavigationStarting(Callback<ICoreWebView2NavigationStartingEventHandler>([&w](ICoreWebView2 *, ICoreWebView2NavigationStartingEventArgs *a) -> HRESULT {
         LPWSTR p = nullptr;
         a->get_Uri(&p);
-        return allowed(w, take(p)) ? S_OK : a->put_Cancel(TRUE);
+        return allowed(w.label, take(p), false) ? S_OK : a->put_Cancel(TRUE);
     }).Get(), &token)) &&
     SUCCEEDED(v->add_NavigationCompleted(Callback<ICoreWebView2NavigationCompletedEventHandler>([&w](ICoreWebView2 *, ICoreWebView2NavigationCompletedEventArgs *a) -> HRESULT {
         BOOL ok = FALSE;
@@ -280,7 +326,7 @@ static bool install_policy(Window &w) {
         LPWSTR source = nullptr, message = nullptr;
         if (FAILED(a->get_Source(&source))) return S_OK;
         auto url = take(source);
-        if (!allowed(w, url) || FAILED(a->TryGetWebMessageAsString(&message))) return S_OK;
+        if (!allowed(w.label, url, true) || FAILED(a->TryGetWebMessageAsString(&message))) return S_OK;
         auto body = take(message);
         if (body.size() <= max_message) {
             auto s = utf8(body);
@@ -330,11 +376,9 @@ static int open_window(const string &id, const string &value) {
     if (!field_id(id) || windows.count(id)) return LYRA_FAILED;
     auto w = std::make_shared<Window>();
     w->label = id;
-    auto rule = rules.find(id);
-    if (rule != rules.end()) for (const auto &s : split(rule->second, '\n')) w->frames.push_back(wide(s));
     auto opts = split(value, '\n');
     w->url = wide(field(opts, "url"));
-    if (!allowed(*w, w->url)) return LYRA_FAILED;
+    if (!allowed(id, w->url, true)) return LYRA_FAILED;
     auto script = scripts.find(id);
     if (script != scripts.end()) w->script = L"(()=>{if(window===window.top){\n" + wide(script->second) + L"\n}})();";
     w->agent = wide(field(opts, "user_agent"));
@@ -456,6 +500,8 @@ int32_t lyra_host_init(const uint8_t *dir, size_t dn, const uint8_t *args, size_
     if (!environment) return *status == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) ? LYRA_UNSUPPORTED : LYRA_FAILED;
     LPWSTR version = nullptr;
     if (SUCCEEDED(environment->get_BrowserVersionString(&version))) webview_version = take(version);
+    auto initial = bytes(args, an);
+    if (!initial.empty() && initial.find('\0') == string::npos && !wide(initial).empty()) links(initial, true);
     return LYRA_OK;
 }
 void lyra_host_wake(void) { if (wake_event) SetEvent(wake_event); }
@@ -477,7 +523,8 @@ uint64_t lyra_host_pump(uint32_t ms, uint8_t *out, size_t cap) {
 
 static int set_tray(const string &value) {
     auto lines = split(value, '\n');
-    if (lines.front().rfind("style=", 0) != 0) return LYRA_FAILED;
+    const auto &style = lines.front();
+    if (style != "style=0" && style != "style=1" && style != "style=2") return LYRA_FAILED;
     HMENU menu = CreatePopupMenu();
     if (!menu) return LYRA_FAILED;
     std::vector<string> items;
@@ -488,7 +535,14 @@ static int set_tray(const string &value) {
         items.push_back(parts[0]);
         AppendMenuW(menu, MF_STRING | (parts[2] == "1" ? MF_ENABLED : MF_GRAYED), items.size(), wide(parts[1]).c_str());
     }
-    if (!tray_menu && !add_tray()) { DestroyMenu(menu); return LYRA_UNSUPPORTED; }
+    HICON glyph = make_tray_icon(style == "style=1" || (style == "style=0" && theme() == "dark"));
+    if (!glyph || !set_tray_icon(tray_menu ? NIM_MODIFY : NIM_ADD, glyph)) {
+        if (glyph) DestroyIcon(glyph);
+        DestroyMenu(menu);
+        return LYRA_UNSUPPORTED;
+    }
+    if (tray_icon) DestroyIcon(tray_icon);
+    tray_icon = glyph;
     if (tray_menu) DestroyMenu(tray_menu);
     tray_menu = menu;
     tray_items = std::move(items);
@@ -528,7 +582,7 @@ static bool launch() {
     STARTUPINFOW startup{};
     startup.cb = sizeof(startup);
     PROCESS_INFORMATION p{};
-    wstring command = L"\"" + exe + L"\"";
+    wstring command = L"\"" + exe + L"\" --lyra-native-restart";
     if (!CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, &p)) return false;
     CloseHandle(p.hProcess);
     CloseHandle(p.hThread);
@@ -605,11 +659,25 @@ int32_t lyra_host_call(const uint8_t *op, size_t on, const uint8_t *target, size
     }
     const auto value = bytes(data, dn);
     if (value.find('\0') != string::npos || (!value.empty() && wide(value).empty())) return LYRA_FAILED;
-    if (name == "frames" || name == "script") {
+    if (name == "frames" || name == "main_frames") {
+        if (!field_id(id)) return LYRA_FAILED;
+        std::vector<wstring> list;
+        for (const auto &line : split(value, '\n')) {
+            if (line.empty()) continue;
+            auto rule = wide(line);
+            if (!valid_rule(rule)) return LYRA_FAILED;
+            list.push_back(std::move(rule));
+        }
+        (name == "frames" ? rules : main_rules)[id] = std::move(list);
+    } else if (name == "script") {
         if (windows.count(id)) return LYRA_FAILED;
-        (name == "frames" ? rules : scripts)[id] = value;
+        scripts[id] = value;
     } else if (name == "open") return open_window(id, value);
-    else if (name == "exit") { exiting = true; windows.clear(); }
+    else if (name == "exit") {
+        exiting = true;
+        windows.clear();
+        if (tray_icon) { set_tray_icon(NIM_DELETE, tray_icon); DestroyIcon(tray_icon); tray_icon = nullptr; }
+    }
     else if (name == "tray") return set_tray(value);
     else if (name == "shortcut") return shortcut(id, value);
     else if (name == "shortcut_clear") {
@@ -667,7 +735,7 @@ int32_t lyra_host_call(const uint8_t *op, size_t on, const uint8_t *target, size
             else if (name == "eval") hr = w.view->ExecuteScript(wide(value).c_str(), nullptr);
             else if (name == "navigate") {
                 auto url = wide(value);
-                if (!allowed(w, url)) { event("external", id, {}, value); return LYRA_FAILED; }
+                if (!allowed(w.label, url, true)) { event("external", id, {}, value); return LYRA_FAILED; }
                 hr = w.view->Navigate(url.c_str());
             } else if (name == "zoom") {
                 char *end;
@@ -701,7 +769,7 @@ uint64_t lyra_host_query(const uint8_t *name, size_t nn, const uint8_t *target, 
     const auto key = bytes(name, nn), id = bytes(target, tn);
     string value;
     if (key == "theme") value = theme();
-    else if (key == "exe" || key == "executable") value = utf8(exe);
+    else if (key == "exe") value = utf8(exe);
     else if (key == "webview") value = utf8(webview_version);
     else if (key == "autostart") value = RegGetValueW(HKEY_CURRENT_USER, run_key, app_id, RRF_RT_REG_SZ, nullptr, nullptr, nullptr) == ERROR_SUCCESS ? "1" : "0";
     else if (key == "secret") {
