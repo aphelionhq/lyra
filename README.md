@@ -18,6 +18,16 @@
 
 </div>
 
+<div align="center">
+
+  <a href="docs/demo/lyra-demo.mp4">
+    <img src="docs/demo/lyra-demo.webp" alt="Lyra demo: the player, the settings and the miniplayer" width="900">
+  </a>
+
+  <p><em>Player, settings and miniplayer in about 13 seconds, without sound. Click the preview for the MP4.</em></p>
+
+</div>
+
 > **Attribution:** Lyra is a Rust port of [YouTube Music Desktop App](https://github.com/ytmdesktop/ytmdesktop) by NovusTheory and its contributors, under the same GPL-3.0 licence. It is not affiliated with YouTube or Google.
 
 ---
@@ -47,6 +57,16 @@
 | **Look** | Zoom, your own CSS, always visible volume slider |
 | **Connections** | Discord presence, Last.fm scrobbling, song notifications |
 | **Companion API** | Compatible with ytmdesktop v1 for Stream Deck, phones and scripts |
+
+<div align="center">
+
+| Player | Miniplayer |
+| --- | --- |
+| <img src="docs/screenshots/player.png" alt="Lyra playing a song with the queue on the right" width="620"> | <img src="docs/screenshots/miniplayer.png" alt="Lyra miniplayer with progress ring, controls and volume" width="250"> |
+
+<img src="docs/screenshots/settings.png" alt="Lyra settings, General page" width="560">
+
+</div>
 
 ---
 
