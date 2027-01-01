@@ -3,7 +3,7 @@ name: CI
 on:
   push:
     branches: [develop, master]
-    tags: ["v*"]
+    tags: ['v*']
   pull_request:
 
 permissions:
@@ -13,100 +13,71 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
-env:
-  LINUX_LIBRARIES: libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libdbus-1-dev
-  # A slow mirror must fail fast and retry, not hang the job.
-  APT: sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20
-
 jobs:
   test:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, ubuntu-22.04, windows-latest]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v6
-      - if: runner.os == 'Linux'
-        timeout-minutes: 10
-        run: $APT update && $APT install -y $LINUX_LIBRARIES
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --check
-      - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked
-
-  release:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: test
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    env:
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
-    steps:
-      - run: gh release view "$GITHUB_REF_NAME" || gh release create "$GITHUB_REF_NAME" --verify-tag --draft --generate-notes --title "Lyra $GITHUB_REF_NAME"
-
-  # Release builds run here, never on a laptop.
-  bundle:
-    needs: release
-    permissions:
-      contents: write
-    strategy:
-      fail-fast: false
-      matrix:
         include:
-          - { os: macos-latest, target: universal-apple-darwin, bundles: dmg }
-          - { os: windows-latest, target: x86_64-pc-windows-msvc, bundles: "nsis,msi" }
-          # Built on the oldest supported Ubuntu, so the packages also run on older systems.
-          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, bundles: "deb,rpm,appimage" }
-          - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, bundles: "deb,rpm,appimage" }
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+          - { runner: macos-15, os: macos, arch: aarch64 }
+          - { runner: ubuntu-24.04, os: linux, arch: x86_64 }
+          - { runner: ubuntu-24.04-arm, os: linux, arch: aarch64 }
+          - { runner: windows-2025, os: windows, arch: x86_64 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
     env:
-      LYRA_LASTFM_API_KEY: ${{ secrets.LYRA_LASTFM_API_KEY }}
-      LYRA_LASTFM_API_SECRET: ${{ secrets.LYRA_LASTFM_API_SECRET }}
+      MACOSX_DEPLOYMENT_TARGET: '15.0'
     steps:
       - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
       - if: runner.os == 'Linux'
-        timeout-minutes: 10
-        run: $APT update && $APT install -y $LINUX_LIBRARIES xdg-utils gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav
-      - if: runner.os == 'macOS'
-        run: rustup target add x86_64-apple-darwin aarch64-apple-darwin
-      - uses: Swatinem/rust-cache@v2
-        with: { key: "${{ matrix.target }}" }
-      - run: cargo install tauri-cli --version "^2" --locked
-      - run: cargo tauri build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }} -- --locked
-      - if: runner.os == 'Linux'
-        run: tar -C target/${{ matrix.target }}/release -czf "target/${{ matrix.target }}/release/bundle/lyra-${GITHUB_REF_NAME#v}-linux-${{ runner.arch }}.tar.gz" lyra
-      - name: Publish
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
+        name: Install GTK, WebKitGTK, tray, keyring and X11 SDKs
         run: |
-          cd target/${{ matrix.target }}/release/bundle
-          files=()
-          while IFS= read -r file; do files+=("$file"); done < <(find . -type f \( -name '*.dmg' -o -name '*.deb' -o -name '*.rpm' -o -name 'Lyra*.AppImage' -o -name '*.msi' -o -name '*-setup.exe' -o -name 'lyra-*.tar.gz' \))
-          [ "${#files[@]}" -gt 0 ]
-          # One name for every system: lyra-<version>-<os>-<arch>.<type>
-          case "${{ matrix.target }}" in
-            universal-apple-darwin) system=macos-universal ;;
-            x86_64-pc-windows-msvc) system=windows-x86_64 ;;
-            x86_64-unknown-linux-gnu) system=linux-x86_64 ;;
-            aarch64-unknown-linux-gnu) system=linux-aarch64 ;;
-          esac
-          for i in "${!files[@]}"; do
-            case "${files[i]}" in *-setup.exe) type=-setup.exe ;; *.tar.gz) type=.tar.gz ;; *) type=".${files[i]##*.}" ;; esac
-            name="lyra-${GITHUB_REF_NAME#v}-$system$type"
-            [ "${files[i]#./}" = "$name" ] || mv "${files[i]}" "$name"
-            files[i]="$name"
-          done
-          gh release upload "$GITHUB_REF_NAME" --clobber "${files[@]}"
+          apt=(sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=20)
+          "${apt[@]}" update
+          "${apt[@]}" install -y clang-18 libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libsecret-1-dev libx11-dev
+          echo BLOOD_CC=clang-18 >> "$GITHUB_ENV"
+      - if: runner.os == 'Windows'
+        name: Stage the pinned WebView2 SDK
+        shell: pwsh
+        run: |
+          $llvm = Join-Path $env:ProgramFiles 'LLVM/bin'
+          if (!(Test-Path "$llvm/clang.exe") -or !(Test-Path "$llvm/lld-link.exe")) { throw 'LLVM and lld-link required' }
+          $llvm | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          "BLOOD_CC=$llvm/clang.exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          ./scripts/setup-webview2.ps1
+      - name: Install and verify Blood 0.0.30
+        shell: bash
+        run: python scripts/install-blood.py "$RUNNER_TEMP/lyra-blood"
+      - run: blood check
+      - run: blood lint
+      - run: blood test
+      - if: startsWith(github.ref, 'refs/tags/v')
+        name: Build and package Lyra
+        shell: bash
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          mkdir -p target dist
+          binary=target/lyra
+          [[ $RUNNER_OS != Windows ]] || binary+=.exe
+          blood build lyra.main -o "$binary"
+          scripts/package.sh "$version" "${{ matrix.os }}" "${{ matrix.arch }}" "$binary" dist
+        env:
+          LYRA_LASTFM_API_KEY: ${{ secrets.LYRA_LASTFM_API_KEY }}
+          LYRA_LASTFM_API_SECRET: ${{ secrets.LYRA_LASTFM_API_SECRET }}
+      - if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@v6
+        with:
+          name: lyra-${{ matrix.os }}-${{ matrix.arch }}
+          path: dist/lyra-*
+          if-no-files-found: error
 
   publish:
-    needs: bundle
-    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: test
+    runs-on: ubuntu-24.04
     permissions:
       actions: write
       contents: write
@@ -114,11 +85,17 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
-      - name: Checksums, then publish
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: lyra-*
+          merge-multiple: true
+          path: dist
+      - name: Publish checksummed release
+        working-directory: dist
         run: |
-          gh release download "$GITHUB_REF_NAME" --dir files
-          cd files && rm -f SHA256SUMS && sha256sum * > SHA256SUMS
-          gh release upload "$GITHUB_REF_NAME" --clobber SHA256SUMS
+          export LC_ALL=C
+          sha256sum lyra-* > SHA256SUMS
+          gh release view "$GITHUB_REF_NAME" || gh release create "$GITHUB_REF_NAME" --verify-tag --draft --generate-notes --title "Lyra $GITHUB_REF_NAME"
+          gh release upload "$GITHUB_REF_NAME" --clobber lyra-* SHA256SUMS
           gh release edit "$GITHUB_REF_NAME" --draft=false
-          # A release made by Actions starts no other workflow, so start the issue comments here.
           gh workflow run community.yml -f release="$GITHUB_REF_NAME"
