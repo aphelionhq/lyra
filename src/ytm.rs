@@ -124,10 +124,23 @@ fn sane_bounds(app: &AppHandle, b: Bounds) -> bool {
         })
 }
 
+/// The page to open again. The last song wins, because the last page may be one browsed while it played.
+fn last_page(config: &crate::config::Config) -> Option<Url> {
+    let state = &config.state;
+    if state.last_video_id.is_empty() {
+        return Url::parse(&state.last_url).ok().filter(is_music);
+    }
+    let mut params = vec![("v", &state.last_video_id)];
+    if !state.last_playlist_id.is_empty() {
+        params.push(("list", &state.last_playlist_id));
+    }
+    Url::parse_with_params("https://music.youtube.com/watch", params).ok()
+}
+
 pub fn create_window(app: &AppHandle) -> Result<WebviewWindow> {
     let state = app.state::<AppState>();
     let config = state.config.get();
-    let restored = config.playback.continue_where_you_left_off.then(|| Url::parse(&config.state.last_url).ok()).flatten().filter(is_music);
+    let restored = config.playback.continue_where_you_left_off.then(|| last_page(&config)).flatten();
     let paused = restored.as_ref().is_some_and(|url| url.as_str() != HOME) && config.playback.continue_where_you_left_off_paused;
     let url = restored.unwrap_or(Url::parse(HOME)?);
     let pause_url = serde_json::to_string(&paused.then(|| url.as_str()))?;
@@ -599,6 +612,20 @@ pub fn ytm_event(webview: WebviewWindow, name: String, args: Value) -> std::resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restores_the_last_song_over_the_last_page() {
+        let mut config = crate::config::Config::default();
+        config.state.last_url = HOME.into();
+        assert_eq!(last_page(&config).unwrap().as_str(), HOME);
+        config.state.last_video_id = "dCfYh10G1BA".into();
+        assert_eq!(last_page(&config).unwrap().as_str(), "https://music.youtube.com/watch?v=dCfYh10G1BA");
+        config.state.last_playlist_id = "RDAMVMdQw4w9WgXcQ".into();
+        assert_eq!(last_page(&config).unwrap().as_str(), "https://music.youtube.com/watch?v=dCfYh10G1BA&list=RDAMVMdQw4w9WgXcQ");
+        config.state = Default::default();
+        config.state.last_url = "https://evil.test/".into();
+        assert_eq!(last_page(&config), None);
+    }
 
     #[test]
     fn navigation_has_exact_hosts_and_paths() {
