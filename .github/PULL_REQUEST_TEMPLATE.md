@@ -14,7 +14,7 @@ Fixes # (issue)
 
 ## How has this been tested?
 
-Commands run and what they showed (`cargo test`, `scripts/live-check.py`), and on which system.
+Commands run and what they showed (`blood test`, `scripts/live-check.py`), and on which system.
 
 ## Checklist
 
