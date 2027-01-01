@@ -1,0 +1,507 @@
+namespace lyra
+
+priv const WAIT_FOREVER: u32 = 4294967295
+priv const MAX_EVENT: u64 = 16777216
+
+priv layer NativeCoreHost: CoreHost needs { Host } {
+    fn call(op: str, target: str, payload: str) -> i32 {
+        Host.call(std.bytes.of_str(op), std.bytes.of_str(target), std.bytes.of_str(payload))
+    }
+    fn query(name: str, target: str) -> str {
+        let key = std.bytes.of_str(name)
+        let label = std.bytes.of_str(target)
+        let buf = Vec.filled(1024, 0u8)
+        let n = Host.query(key, label, mut buf.items.slice_mut(0, buf.len()))
+        if n > MAX_EVENT { return "" }
+        if n > buf.len() {
+            buf = Vec.filled(n, 0u8)
+            let m = Host.query(key, label, mut buf.items.slice_mut(0, buf.len()))
+            if m != n { return "" }
+        }
+        std.text.from_utf8_slice(buf.view_of()[0..n]) ?? ""
+    }
+    fn pump(timeout: u32) -> str {
+        let buf = Vec.filled(16384, 0u8)
+        let n = Host.pump(timeout, mut buf.items.slice_mut(0, buf.len()))
+        if n > MAX_EVENT {
+            // The ABI has no discard operation for an oversized event. Exit instead of wedging.
+            return "quit\t\t\n"
+        }
+        if n > buf.len() {
+            buf = Vec.filled(n, 0u8)
+            let m = Host.pump(0, mut buf.items.slice_mut(0, buf.len()))
+            if m != n { return "" }
+        }
+        std.text.from_utf8_slice(buf.view_of()[0..n]) ?? ""
+    }
+}
+
+pub struct App {
+    config: ConfigStore
+    player: PlayerState
+    memory: Memory
+    signing_in: bool
+    premium_redirected: bool
+    recovered: bool
+    done: bool
+    pending_link: Option<std.json.Value>
+    link_end: u64
+    pending_url: Option<str>
+    url_end: u64
+    main_bounds_end: u64
+    mini_bounds_end: u64
+    progress: str
+}
+
+pub fn App.new(move config: ConfigStore) -> App {
+    App {
+        config: move config, player: PlayerState.empty(), memory: Memory {
+            companion_server_auth_window_enabled: false, companion_server_error: .None, discord_presence_connection_failed: false,
+            shortcuts_failed: [], last_fm_signed_in: false, last_fm_status: .None, ytm_status: "loading",
+        },
+        signing_in: false, premium_redirected: false, recovered: false, done: false, pending_link: .None,
+        link_end: 0, pending_url: .None, url_end: 0, main_bounds_end: 0, mini_bounds_end: 0, progress: "",
+    }
+}
+
+priv fn as_value<T: std.Json>(v: T) -> std.json.Value { std.json.Value.parse(std.json.encode(v)) ?? .Null }
+
+// Use JSON.parse on JSON-encoded text rather than a JS object literal (different __proto__ semantics).
+priv fn js_data(value: std.json.Value) -> str { "JSON.parse(${std.json.encode(value.encode())})" }
+
+priv fn local_page(label: str, origin: str) -> bool {
+    let url = std.url.parse(origin) ?? { return false }
+    if url.scheme != "lyra" || url.host != "app" || url.port.is_some() || !url.userinfo.is_empty() { return false }
+    if label == "settings" { return url.path == "/settings.html" }
+    if label == "miniplayer" { return url.path == "/miniplayer.html" }
+    label.starts_with("authorize-") && url.path == "/authorize.html"
+}
+
+pub fn command_allowed(label: str, origin: str, command: str) -> bool {
+    if label == "main" { return is_music(origin) && (command == "ytm_event" || command == "open_window") }
+    if !local_page(label, origin) { return false }
+    match label {
+        "settings" => match command {
+            "open_window" | "config_get" | "config_set" | "memory_get" | "memory_set" | "pick_css" | "app_info" | "restart" |
+            "companion_tokens" | "companion_revoke" | "lastfm_authenticate" | "lastfm_sign_out" | "check_update" => true,
+            _ => false,
+        },
+        "miniplayer" => match command { "open_window" | "player_get" | "player_command" | "close_window" => true, _ => false },
+        _ => command == "companion_pending" || command == "companion_decide",
+    }
+}
+
+priv fn reply(label: str, sender: str, id: u64, ok: bool, value: std.json.Value) needs { CoreHost } {
+    // Recheck the document in JS in case it navigated after the native frame generated this event.
+    desktop_call("eval", label, "if (window === window.top && location.href === ${std.json.encode(sender)}) window.__lyraHost?.reply(${std.json.encode(id)}, ${std.json.encode(ok)}, ${js_data(value)});")
+}
+
+priv fn emit(label: str, event: str, value: std.json.Value) needs { CoreHost } {
+    let page = "lyra://app/$label.html"
+    desktop_call("eval", label, "if (window === window.top && location.protocol + '//' + location.host + location.pathname === ${std.json.encode(page)}) window.__lyraHost?.emit(${std.json.encode(event)}, ${js_data(value)});")
+}
+
+priv fn status(mut app: App, next: str) { if app.memory.ytm_status != next { app.memory.ytm_status = next.clone() } }
+
+priv fn remote_script(method: str, value: std.json.Value) -> str {
+    "if (window === window.top && location.origin === 'https://music.youtube.com') globalThis.__lyra?.[${std.json.encode(method)}](${js_data(value)});"
+}
+
+pub fn execute_player(command: str, value: std.json.Value) needs { CoreHost } fails { BridgeError } {
+    let args = command_args(command, value)?
+    let current = CoreHost.query("url", "main")
+    if current.is_empty() { fail BridgeError { message: "YouTube Music window unavailable" } }
+    if !is_music(current) { fail BridgeError { message: "YouTube Music is not loaded" } }
+    if CoreHost.call("eval", "main", remote_script("execute", as_value(args))) != 0 { fail BridgeError { message: "YouTube Music command failed" } }
+}
+
+priv fn config_error() -> BridgeError { BridgeError { message: "could not save settings" } }
+
+priv fn save_config(mut app: App, next: Config) needs { std.sys.Fs, std.sys.Stdio } {
+    let _ = app.config.save(next) catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Lyra: could not save settings"); false } }
+}
+
+priv fn options(config: Config) -> std.json.Value needs { std.sys.Fs } {
+    let appearance = config.appearance
+    let css: Option<str> = if appearance.custom_css_enabled && appearance.custom_css_path is .Some(path) { try read_css(path) } else { .None }
+    let args = std.json.object()
+    args.push("volumeSlider", as_value(appearance.always_show_volume_slider))
+    args.push("ratio", as_value(config.playback.ratio_volume))
+    args.push("blockAds", as_value(config.playback.block_ads))
+    args.push("css", as_value(css))
+    args.finish()
+}
+
+priv fn configure_player(config: Config) needs { CoreHost, std.sys.Fs } {
+    let zoom = std.num.clamp(config.appearance.zoom, 30, 300).to_f64() / 100.0
+    desktop_call("zoom", "main", "$zoom")
+    desktop_call("eval", "main", remote_script("configure", options(config)))
+}
+
+priv fn queue_url(mut app: App, url: str, now: u64) {
+    if url.len() <= 8192 && app.pending_url != .Some(url.clone()) {
+        app.pending_url = .Some(url.clone())
+        app.url_end = now + 500000000
+    }
+}
+
+priv fn handle_remote(mut app: App, move event: RemoteEvent, sender: str, now: u64) needs { CoreHost, std.sys.Fs, std.sys.Stdio } {
+    match event {
+        .Page { url, ready, refresh } => {
+            // Native frame URL, webview URL and reported URL have to describe the same document.
+            let reported = std.url.parse(url) ?? { return }
+            let posted = std.url.parse(sender) ?? { return }
+            let current = std.url.parse(CoreHost.query("url", "main")) ?? { return }
+            if reported.text != current.text || posted.text != current.text { return }
+            queue_url(mut app, current.text, now)
+            if refresh { configure_player(app.config.current) }
+            if ready { status(mut app, "ready") }
+        },
+        .HookError => status(mut app, "error: YouTube Music player hook not ready"),
+        .ScriptError => std.sys.Stdio.eprintln("Lyra: injected player operation failed"),
+        .Progress { seconds } => { app.player.video_progress = seconds },
+        .Track { state } => { app.player.track_state = state },
+        .Details { video, playlist, full } => {
+            if app.player.video_details != .Some(video.clone()) || app.player.has_full_metadata != full {
+                let title = if full { "${video.title} - ${video.author} | Lyra" } else { "Lyra" }
+                desktop_call("title", "main", title)
+            }
+            if app.config.current.state.last_video_id != video.id {
+                let config = app.config.current.clone()
+                config.state.last_video_id = video.id.clone()
+                config.state.last_playlist_id = if playlist is .Some(id) { id.clone() } else { "" }
+                save_config(mut app, config)
+            }
+            app.player.video_details = .Some(move video)
+            app.player.playlist_id = move playlist
+            app.player.has_full_metadata = full
+        },
+        .Store { queue, like, volume, muted, ad } => { let _ = player_apply_store(mut app.player, move queue, like, volume, muted, ad) },
+        // Integration insertion point in run_app forwards validated one-off events as well as snapshots.
+        .NewPlayback | .PlaylistCreated { .. } | .PlaylistDeleted { .. } | .Playlists { .. } => {},
+    }
+}
+
+priv fn read_string(args: std.json.Value, key: str) -> str fails { BridgeError } {
+    let .Some(s) = player_text(field(args, key), 4096) else { fail BridgeError { message: "invalid arguments" } }
+    s
+}
+
+priv fn do_command(mut app: App, label: str, sender: str, command: str, args: std.json.Value, now: u64) -> std.json.Value needs { CoreHost, std.sys.Fs, std.sys.Stdio } fails { BridgeError } {
+    match command {
+        "ytm_event" => {
+            let name = field(args, "name").as_str() ?? ""
+            let current = CoreHost.query("url", "main")
+            if !is_music(current) || !is_music(sender) { fail BridgeError { message: "rejected player event" } }
+            let .Some(event) = parse_remote_event(name, field(args, "args")) else { fail BridgeError { message: "rejected player event" } }
+            handle_remote(mut app, move event, sender, now)
+        },
+        "open_window" => open_desktop(app.config.current, read_string(args, "name")?)?,
+        "config_get" => { return visible_config(app.config.current) },
+        "config_set" => {
+            if !args.get_view("value").is_some() { fail BridgeError { message: "invalid arguments" } }
+            let key = read_string(args, "key")?
+            let next = config_with_key(app.config.current, key, field(args, "value")) catch {
+                ConfigError { message } => { fail BridgeError { message: message } },
+            }
+            let _ = app.config.save(next) catch { std.sys.IoError { .. } => { fail config_error() } }
+        },
+        "memory_get" => { return as_value(app.memory) },
+        "memory_set" => {
+            let .Some(enabled) = field(args, "companionServerAuthWindowEnabled").as_bool() else { fail BridgeError { message: "invalid arguments" } }
+            app.memory.companion_server_auth_window_enabled = enabled
+        },
+        "player_get" => { return as_value(app.player) },
+        "player_command" => execute_player(read_string(args, "command")?, field(args, "value"))?,
+        "pick_css" => {
+            if CoreHost.call("pick", "css", "css") != 0 { fail BridgeError { message: "could not open CSS picker" } }
+        },
+        "app_info" => {
+            let os = if std.os.macos() { "macos" } else if std.os.windows() { "windows" } else { "linux" }
+            let out = std.json.object()
+            out.push("version", json_str(VERSION)); out.push("os", json_str(os)); out.push("webview", json_str(CoreHost.query("webview", "")))
+            out.push("lastFmAvailable", .Bool { value: false })
+            return out.finish()
+        },
+        "restart" => {
+            flush_url(mut app)
+            snapshot_bounds(mut app, "main")
+            snapshot_bounds(mut app, "miniplayer")
+            if CoreHost.call("restart", "", "") != 0 { fail BridgeError { message: "could not restart Lyra" } }
+            app.done = true
+        },
+        "close_window" => { close_window(mut app, label) },
+        "companion_tokens" => { return as_value(Vec.new<str>()) },
+        "companion_pending" => {},
+        _ => fail BridgeError { message: "integration unavailable" },
+    }
+    .Null
+}
+
+priv fn page_message(mut app: App, label: str, sender: str, body: str, now: u64) needs { CoreHost, std.sys.Fs, std.sys.Stdio } {
+    let req = std.json.Value.parse(body) ?? { return }
+    let .Some(id) = field(req, "id").as_u64() else { return }
+    if id == 0 || id > 9007199254740991 { return }
+    let command = field(req, "command").as_str() ?? ""
+    let trusted = if label == "main" { is_music(sender) } else { local_page(label, sender) }
+    if !trusted { return }
+    if !command_allowed(label, sender, command) { reply(label, sender, id, false, json_str("command not allowed")); return }
+    let args = field(req, "payload")
+    if !args.is_object() { reply(label, sender, id, false, json_str("invalid arguments")); return }
+    let value = do_command(mut app, label, sender, command, args, now) catch {
+        BridgeError { message } => { reply(label, sender, id, false, json_str(message)); return },
+    }
+    reply(label, sender, id, true, value)
+}
+
+priv fn snapshot_bounds(mut app: App, label: str) needs { CoreHost, std.sys.Fs, std.sys.Stdio } {
+    let next = app.config.current.clone()
+    save_window_bounds(mut next, label)
+    save_config(mut app, next)
+}
+
+priv fn quit(mut app: App) needs { CoreHost, std.sys.Fs, std.sys.Stdio } {
+    flush_url(mut app)
+    snapshot_bounds(mut app, "main")
+    snapshot_bounds(mut app, "miniplayer")
+    desktop_call("exit", "")
+    app.done = true
+}
+
+priv fn close_window(mut app: App, label: str) needs { CoreHost, std.sys.Fs, std.sys.Stdio } {
+    snapshot_bounds(mut app, label)
+    if label == "main" {
+        if std.os.macos() || app.config.current.general.hide_to_tray_on_close { desktop_call("hide", "main") } else { quit(mut app) }
+    } else {
+        desktop_call("close", label)
+        if label == "miniplayer" { focus_window("main") }
+    }
+}
+
+priv fn menu(mut app: App, action: str) needs { CoreHost, std.sys.Fs, std.sys.Stdio } {
+    match action {
+        "tray" => show_main(),
+        "show" => {
+            let flags = CoreHost.query("flags", "main").split(" ")
+            if CoreHost.query("bounds", "miniplayer").is_empty() && flags.contains("visible") && !flags.contains("minimized") { desktop_call("hide", "main") }
+            else { show_main() }
+        },
+        "settings" | "miniplayer" => { let _ = try open_desktop(app.config.current, action) },
+        "quit" => quit(mut app),
+        "back" | "forward" | "reload" => desktop_call(action, "main"),
+        "signIn" => desktop_call("navigate", "main", LOGIN),
+        "playPause" | "previous" | "next" | "toggleLike" | "toggleDislike" => { let _ = try execute_player(action, .Null) },
+        _ => {},
+    }
+}
+
+priv fn load_page(mut app: App, phase: str, url: str, now: u64) needs { CoreHost, std.sys.Fs } {
+    if phase == "started" {
+        if url.is_empty() { status(mut app, "loading"); return }
+        if left_app(app.signing_in, url) {
+            status(mut app, "error: blocked YouTube Music navigation")
+            if allowed_external(url) { desktop_call("browser", "", url) }
+            if !app.recovered { app.recovered = true; desktop_call("navigate", "main", HOME) }
+        } else {
+            if (try std.url.parse(url)) is .Ok(page) && page.host.starts_with("accounts.") { app.signing_in = true }
+            status(mut app, "loading")
+        }
+    } else if phase == "finished" {
+        if is_music(url) {
+            app.signing_in = false; app.premium_redirected = false; app.recovered = false
+            desktop_call("free", "main")
+            queue_url(mut app, url, now)
+            configure_player(app.config.current)
+        } else if allowed_navigation(url) {
+            if is_premium(url) && !app.premium_redirected { app.premium_redirected = true; desktop_call("navigate", "main", LOGIN) }
+            else { status(mut app, "ready") }
+        }
+    } else if phase == "failed" { status(mut app, "error: YouTube Music failed to load") }
+}
+
+priv fn queue_link(mut app: App, body: str, now: u64) {
+    for line in body.lines() {
+        if parse_deep_link(line) is .Some(target) { app.pending_link = .Some(move target); app.link_end = now + 20000000000 }
+    }
+}
+
+pub fn handle_host_event(mut app: App, event: str, now: u64) needs { CoreHost, std.sys.Fs, std.sys.Stdio } {
+    let cut = event.find("\n") ?? { return }
+    let header = event[0..cut].clone().split("\t")
+    if header.len() != 3 { return }
+    let body = event[cut + 1..event.len()].clone()
+    let label = header[1]
+    let detail = header[2]
+    match header[0] {
+        "message" => page_message(mut app, label, detail, body, now),
+        "load" => { if label == "main" { load_page(mut app, detail, body, now) } },
+        "external" => { if label == "main" && allowed_external(body) { desktop_call("browser", "", body) } },
+        "menu" => menu(mut app, label),
+        "shortcut" => { let _ = try execute_player(label, .Null) },
+        "close" => close_window(mut app, label),
+        "moved" => {
+            if label == "main" { app.main_bounds_end = now + 300000000 }
+            if label == "miniplayer" { app.mini_bounds_end = now + 300000000 }
+        },
+        "theme" => { if app.config.current.appearance.tray_icon_style == 0 && !std.os.macos() { desktop_call("tray", "", tray_menu(0)) } },
+        "quit" => quit(mut app),
+        "file" => {
+            if label == "css" && !body.is_empty() {
+                let next = app.config.current.clone()
+                next.appearance.custom_css_path = .Some(body.clone())
+                save_config(mut app, next)
+            }
+        },
+        "link" => queue_link(mut app, body, now),
+        "launch" => {
+            queue_link(mut app, body, now)
+            let action = ""
+            for arg in body.lines() {
+                if arg.starts_with("--") { action = arg[2..arg.len()].clone(); break }
+            }
+            if !action.is_empty() { menu(mut app, action) } else if app.pending_link.is_none() { show_main() }
+        },
+        _ => {},
+    }
+}
+
+priv fn flush_url(mut app: App) needs { std.sys.Fs, std.sys.Stdio } {
+    if app.pending_url is .Some(url) {
+        let next = app.config.current.clone()
+        next.state.last_url = url.clone()
+        app.pending_url = .None
+        app.url_end = 0
+        save_config(mut app, next)
+    }
+}
+
+priv fn finish_due(mut app: App, now: u64) needs { CoreHost, std.sys.Fs, std.sys.Stdio } {
+    if app.url_end != 0 && now >= app.url_end { flush_url(mut app) }
+    if app.main_bounds_end != 0 && now >= app.main_bounds_end { app.main_bounds_end = 0; snapshot_bounds(mut app, "main") }
+    if app.mini_bounds_end != 0 && now >= app.mini_bounds_end { app.mini_bounds_end = 0; snapshot_bounds(mut app, "miniplayer") }
+    if app.link_end != 0 {
+        if now >= app.link_end { app.pending_link = .None; app.link_end = 0 }
+        else if app.memory.ytm_status == "ready" && is_music(CoreHost.query("url", "main")) && app.pending_link is .Some(target) {
+            show_main()
+            let _ = try execute_player("navigate", target)
+            app.pending_link = .None; app.link_end = 0
+        }
+    }
+}
+
+priv fn timeout_for(app: App, now: u64) -> u32 {
+    let timeout = WAIT_FOREVER
+    for end in [app.url_end, app.main_bounds_end, app.mini_bounds_end, app.link_end] {
+        if end != 0 {
+            if end <= now { return 0 }
+            timeout = std.num.min(timeout, ((end - now + 999999) / 1000000).to_u32())
+        }
+    }
+    timeout
+}
+
+priv fn update_desktop(mut app: App, previous: Config, prior_player: PlayerState, prior_memory: Memory) needs { CoreHost, std.sys.Fs } {
+    let config = app.config.current
+    if config != previous {
+        emit("settings", "config", visible_config(config))
+        if config.shortcuts != previous.shortcuts { app.memory.shortcuts_failed = register_shortcuts(move config.shortcuts.clone()) }
+        if config.general.start_on_boot != previous.general.start_on_boot { desktop_call("autostart", "", flag(config.general.start_on_boot)) }
+        if config.appearance.tray_icon_style != previous.appearance.tray_icon_style { desktop_call("tray", "", tray_menu(config.appearance.tray_icon_style)) }
+        if config.appearance != previous.appearance || config.playback != previous.playback { configure_player(config) }
+    }
+    if app.player != prior_player { emit("miniplayer", "player", as_value(app.player)) }
+    if app.memory != prior_memory { emit("settings", "memory", as_value(app.memory)) }
+    let progress = if playback_progress(config.playback.progress_in_taskbar, app.player) is .Some((playing, percent)) {
+        if playing { "normal $percent" } else { "paused $percent" }
+    } else { "none" }
+    if progress != app.progress { desktop_call("progress", "main", progress); app.progress = move progress }
+}
+
+pub fn run_app(mut app: App) needs { CoreHost, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    // Integration hook: start workers here; send player/config snapshots on change below, and
+    // drain their result channel after each pump. Producers must call HostWake.wake() after send.
+    while !app.done {
+        let before = app.config.current.clone()
+        let player = app.player.clone()
+        let memory = app.memory.clone()
+        let event = CoreHost.pump(timeout_for(app, std.sys.Clock.now()))
+        let now = std.sys.Clock.now()
+        if !event.is_empty() { handle_host_event(mut app, event, now) }
+        if !app.done {
+            finish_due(mut app, now)
+            update_desktop(mut app, before, player, memory)
+        }
+    }
+}
+
+priv fn load_asset(root: str, file: str) -> str needs { std.sys.Fs } fails { BridgeError } {
+    std.sys.Fs.read_text(std.path.join(root, file)) ?? { fail BridgeError { message: "missing Lyra asset: $file" } }
+}
+
+priv fn install_ui(root: str) -> str needs { CoreHost, std.sys.Fs } fails { BridgeError } {
+    let script = load_asset(root, "inject/bridge.js")?
+    for file in ["app.css", "authorize.css", "authorize.html", "authorize.js", "lyra.svg", "miniplayer.css", "miniplayer.html", "miniplayer.js", "settings.css", "settings.html", "settings.js"] {
+        let text = load_asset(root, "ui/$file")?
+        if CoreHost.call("asset", file, text) != 0 { fail BridgeError { message: "could not register Lyra asset: $file" } }
+    }
+    for label in ["settings", "miniplayer"] { desktop_call("script", label, script) }
+    script
+}
+
+priv fn open_main(mut app: App, root: str) needs { CoreHost, std.sys.Fs } fails { BridgeError } {
+    let bridge = install_ui(root)?
+    let config = app.config.current
+    let restored = if config.playback.continue_where_you_left_off { last_page(config) ?? HOME } else { HOME }
+    // Canonicalize before placing the URL in the Host's line protocol.
+    let url = (std.url.parse(restored) ?? { fail BridgeError { message: "invalid restored page" } }).text
+    let pause: Option<str> = if url != HOME && config.playback.continue_where_you_left_off_paused { .Some(url.clone()) } else { .None }
+    let script = "$bridge\n"
+    for file in ["signin.js", "hook.js", "adblock.js", "remote.js", "extras.js"] {
+        script.push(load_asset(root, "inject/$file")?)
+        script.push("\n")
+    }
+    script.push("start(${std.json.encode(pause)}, ${std.json.encode(config.playback.block_ads)});\n})();")
+    if CoreHost.call("frames", "main", frame_rules()) != 0 || CoreHost.call("script", "main", script) != 0 { fail BridgeError { message: "could not register YouTube Music bridge" } }
+    let size = main_bounds(config.state.window_bounds, CoreHost.query("screens", ""))
+    let start_min = config.general.start_minimized
+    if CoreHost.call("open", "main", "url=$url\ntitle=Lyra\n$size\nmin_width=320\nmin_height=240\nresizable=1\ndecorations=1\nvisible=${flag(!start_min)}\nmaximized=${flag(config.state.window_maximized)}\ndevtools=${flag(config.developer.enable_dev_tools)}\n") != 0 { fail BridgeError { message: "could not open YouTube Music window" } }
+    if start_min { desktop_call("show", "main"); desktop_call("minimize", "main") }
+    configure_player(config)
+    desktop_call("tray", "", tray_menu(config.appearance.tray_icon_style))
+    if std.os.macos() { desktop_call("appmenu", "", APP_MENU) }
+    let autostart = flag(config.general.start_on_boot)
+    if CoreHost.query("autostart", "") != autostart { desktop_call("autostart", "", autostart) }
+    app.memory.shortcuts_failed = register_shortcuts(move config.shortcuts.clone())
+}
+
+priv fn asset_root(exe: str) -> str needs { std.sys.Fs } {
+    let dir = std.path.parent(exe) ?? "."
+    let contents = std.path.parent(dir) ?? "."
+    let resources = std.path.join(contents, "Resources")
+    if std.os.macos() && (std.sys.Fs.exists(std.path.join(resources, "inject/bridge.js")) ?? false) { return resources }
+    dir
+}
+
+priv fn start() -> u8 needs { Host, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+    let dir = config_dir() catch { ConfigError { message } => { std.sys.Stdio.eprintln("Lyra: $message"); return 1 } }
+    let argv = std.os.args()
+    let invoked = if std.os.argv0_bytes() is .Some(bytes) { bytes.to_str() ?? "" } else { "" }
+    let lines = std.text.join(argv, "\n")
+    let rc = Host.init(std.bytes.of_str(dir), std.bytes.of_str(lines))
+    if rc == 1 { return 0 }
+    if rc != 0 { std.sys.Stdio.eprintln("Lyra: native host initialization failed"); return 1 }
+    let config = ConfigStore.load(std.path.join(dir, "config.json")) catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Lyra: could not read settings"); return 1 } }
+    let app = App.new(move config)
+    provide { NativeCoreHost } {
+        let resolved = CoreHost.query("exe", "")
+        let root = asset_root(if resolved.is_empty() { invoked } else { resolved })
+        open_main(mut app, root) catch { BridgeError { message } => { std.sys.Stdio.eprintln("Lyra: $message"); desktop_call("exit", ""); return 1 } }
+        queue_link(mut app, lines, std.sys.Clock.now())
+        run_app(mut app)
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Host } { start() }
+}
