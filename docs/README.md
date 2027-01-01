@@ -17,8 +17,8 @@ Central index for Lyra's architecture, player bridge, release workflow and visua
 | Document | Covers |
 | --- | --- |
 | [01.GIT-COMMIT.md](github/01.GIT-COMMIT.md) | Conventional Commit rules and `.githooks/commit-msg` |
-| [02.GIT-BRANCH.md](github/02.GIT-BRANCH.md) | `develop`, `master`, `YTM-NNN/<type>-*` branches, release and hotfix |
-| [03.GIT-PR-FLOW.md](github/03.GIT-PR-FLOW.md) | PR flow (`YTM-NNN` -> `develop` -> `release/X.Y.Z` -> `master`), CI & versioning |
+| [02.GIT-BRANCH.md](github/02.GIT-BRANCH.md) | `develop`, `master`, `LRA-NNN/<type>-*` branches, release and hotfix |
+| [03.GIT-PR-FLOW.md](github/03.GIT-PR-FLOW.md) | PR flow (`LRA-NNN` -> `develop` -> `release/X.Y.Z` -> `master`), CI & versioning |
 
 ## Media & Brand
 

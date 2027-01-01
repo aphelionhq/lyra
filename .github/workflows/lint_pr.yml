@@ -1,6 +1,6 @@
 # ref: https://github.com/amannn/action-semantic-pull-request
 # PR titles must follow Conventional Commits, and work branches must be
-# YTM-<number>/<type>-<description> (docs/github/02.GIT-BRANCH.md).
+# LRA-<number>/<type>-<description> (docs/github/02.GIT-BRANCH.md).
 name: "Lint PR"
 
 on:
@@ -32,9 +32,9 @@ jobs:
           types='feat|fix|refactor|perf|docs|test|build|ci|chore|core|style|revert'
           if [[ "$BRANCH" =~ ^(release|hotfix)/[0-9]+\.[0-9]+\.[0-9]+$ ]] \
             || [[ "$BRANCH" =~ ^(develop|master)$ ]] \
-            || [[ "$BRANCH" =~ ^YTM-[0-9]{3,}/($types)-[a-z0-9]+(-[a-z0-9]+)*$ ]]; then
+            || [[ "$BRANCH" =~ ^LRA-[0-9]{3,}/($types)-[a-z0-9]+(-[a-z0-9]+)*$ ]]; then
             echo "ok: $BRANCH"
           else
-            echo "::error::Branch '$BRANCH' must be YTM-<number>/<type>-<description>, e.g. YTM-001/feat-rust-player"
+            echo "::error::Branch '$BRANCH' must be LRA-<number>/<type>-<description>, e.g. LRA-001/feat-rust-player"
             exit 1
           fi

@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Guidance for AI agents working in this repository (`ytm-desktop`, product name **Lyra**).
+Guidance for AI agents working in this repository (`lyra`).
 
 ## What this is
 
@@ -36,4 +36,4 @@ Release builds run in CI. Do not run them on the Mac.
 
 ## Conventions
 
-Branches are `YTM-<number>/<type>-<description>` cut from `origin/develop` (`scripts/new-branch.sh`). Commits follow Conventional Commits in English without AI co-author trailers (`<= 72` characters). Both are enforced by `.githooks/` and `.github/workflows/lint_pr.yml`. See [`docs/github/`](docs/github/).
+Branches are `LRA-<number>/<type>-<description>` cut from `origin/develop` (`scripts/new-branch.sh`). Commits follow Conventional Commits in English without AI co-author trailers (`<= 72` characters). Both are enforced by `.githooks/` and `.github/workflows/lint_pr.yml`. See [`docs/github/`](docs/github/).
