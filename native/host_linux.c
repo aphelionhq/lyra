@@ -1,5 +1,6 @@
 /* GTK and WebKitGTK 4.1 native host. All callbacks dispatch on the default main context. */
 #include "host.h"
+#include "tray_icon.h"
 #include <gtk/gtk.h>
 #include <gdk/gdkx.h>
 #include <webkit2/webkit2.h>
@@ -32,6 +33,7 @@ static GQueue events = G_QUEUE_INIT;
 static gint awakened;
 static gboolean exiting;
 static AppIndicator *tray;
+static char *tray_dir;
 static GPtrArray *hotkeys;
 static unsigned numlock;
 static const SecretSchema secrets = {
@@ -471,7 +473,21 @@ uint64_t lyra_host_pump(uint32_t ms, uint8_t *out, size_t cap) {
 static void menu_click(GtkMenuItem *item, gpointer id) { (void)item; event("menu", id, "", ""); }
 static int set_tray(const char *value) {
     g_auto(GStrv) lines = g_strsplit(value, "\n", -1);
-    if (!lines[0] || !g_str_has_prefix(lines[0], "style=")) return LYRA_FAILED;
+    gint64 style;
+    if (!lines[0] || !g_str_has_prefix(lines[0], "style=") ||
+        !g_ascii_string_to_signed(lines[0] + 6, 10, 0, 2, &style, NULL)) return LYRA_FAILED;
+    if (!tray_dir) tray_dir = g_dir_make_tmp("lyra-tray-XXXXXX", NULL);
+    if (!tray_dir) return LYRA_FAILED;
+    gboolean white = style == 1 || (style == 0 && !strcmp(theme(), "dark"));
+    const char *glyph = white ? "lyra-tray-white" : "lyra-tray-black";
+    g_autofree char *filename = g_strdup_printf("%s/%s.png", tray_dir, glyph);
+    if (!g_file_test(filename, G_FILE_TEST_EXISTS)) {
+        uint8_t pixels[LYRA_TRAY_SIZE * LYRA_TRAY_SIZE * 4];
+        lyra_tray_pixels(white ? 255 : 0, pixels);
+        g_autoptr(GdkPixbuf) image = gdk_pixbuf_new_from_data(pixels, GDK_COLORSPACE_RGB, TRUE, 8,
+            LYRA_TRAY_SIZE, LYRA_TRAY_SIZE, LYRA_TRAY_SIZE * 4, NULL, NULL);
+        if (!gdk_pixbuf_save(image, filename, "png", NULL, NULL)) return LYRA_FAILED;
+    }
     GtkWidget *menu = gtk_menu_new();
     for (char **line = lines + 1; *line; ++line) {
         if (!**line) continue;
@@ -488,7 +504,8 @@ static int set_tray(const char *value) {
         gtk_menu_shell_append(GTK_MENU_SHELL(menu), item);
     }
     gtk_widget_show_all(menu);
-    if (!tray) tray = app_indicator_new(APP, APP, APP_INDICATOR_CATEGORY_APPLICATION_STATUS);
+    if (!tray) tray = app_indicator_new_with_path(APP, glyph, APP_INDICATOR_CATEGORY_APPLICATION_STATUS, tray_dir);
+    app_indicator_set_icon_full(tray, glyph, "Lyra");
     app_indicator_set_menu(tray, GTK_MENU(menu));
     app_indicator_set_status(tray, APP_INDICATOR_STATUS_ACTIVE);
     return LYRA_OK;
@@ -556,7 +573,16 @@ int32_t lyra_host_call(const uint8_t *op, size_t on, const uint8_t *target, size
         if (g_hash_table_contains(windows, id)) return LYRA_FAILED;
         g_hash_table_replace(scripts, g_strdup(id), g_strdup(value));
     } else if (OP("open")) return open_window(id, value);
-    else if (OP("exit")) { exiting = TRUE; g_hash_table_remove_all(windows); }
+    else if (OP("exit")) {
+        exiting = TRUE;
+        g_hash_table_remove_all(windows);
+        if (tray) app_indicator_set_status(tray, APP_INDICATOR_STATUS_PASSIVE);
+        if (tray_dir) {
+            g_autofree char *white = g_build_filename(tray_dir, "lyra-tray-white.png", NULL);
+            g_autofree char *black = g_build_filename(tray_dir, "lyra-tray-black.png", NULL);
+            g_unlink(white); g_unlink(black); g_rmdir(tray_dir);
+        }
+    }
     else if (OP("tray")) return set_tray(value);
     else if (OP("shortcut") || OP("shortcut_clear")) return shortcut(id, value, OP("shortcut_clear"));
     else if (OP("appmenu") || OP("progress")) return LYRA_UNSUPPORTED;

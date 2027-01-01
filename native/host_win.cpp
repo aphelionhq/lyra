@@ -2,6 +2,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include "host.h"
+#include "tray_icon.h"
 #include <windows.h>
 #include <commdlg.h>
 #include <shellapi.h>
@@ -60,6 +61,7 @@ static wstring exe, webview_version;
 static ComPtr<ICoreWebView2Environment> environment;
 static HMENU tray_menu;
 static HICON icon;
+static HICON tray_icon;
 static std::vector<string> tray_items;
 static UINT taskbar_created;
 
@@ -189,16 +191,43 @@ static void resize(Window &w) {
 static UINT dpi(HWND hwnd) { UINT value = GetDpiForWindow(hwnd); return value ? value : 96; }
 static int px(HWND hwnd, int n) { return MulDiv(n, dpi(hwnd), 96); }
 static int dp(HWND hwnd, int n) { return MulDiv(n, 96, dpi(hwnd)); }
-static bool add_tray() {
+static HICON make_tray_icon(bool white) {
+    uint8_t rgba[LYRA_TRAY_SIZE * LYRA_TRAY_SIZE * 4];
+    lyra_tray_pixels(white ? 255 : 0, rgba);
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = LYRA_TRAY_SIZE;
+    bmi.bmiHeader.biHeight = -LYRA_TRAY_SIZE;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    void *bits = nullptr;
+    HBITMAP color = CreateDIBSection(nullptr, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    uint8_t mask_bits[LYRA_TRAY_SIZE * ((LYRA_TRAY_SIZE + 15) / 16) * 2]{};
+    HBITMAP mask = CreateBitmap(LYRA_TRAY_SIZE, LYRA_TRAY_SIZE, 1, 1, mask_bits);
+    HICON result = nullptr;
+    if (color && mask) {
+        auto *dest = static_cast<uint8_t *>(bits);
+        for (size_t i = 0; i < sizeof(rgba); i += 4) {
+            dest[i] = dest[i + 1] = dest[i + 2] = white ? rgba[i + 3] : 0;
+            dest[i + 3] = rgba[i + 3];
+        }
+        ICONINFO info{TRUE, 0, 0, mask, color};
+        result = CreateIconIndirect(&info);
+    }
+    if (mask) DeleteObject(mask);
+    if (color) DeleteObject(color);
+    return result;
+}
+static bool set_tray_icon(DWORD action, HICON glyph) {
     NOTIFYICONDATAW data{};
     data.cbSize = sizeof(data);
     data.hWnd = receiver;
     data.uID = 1;
     data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     data.uCallbackMessage = tray_message;
-    data.hIcon = icon;
+    data.hIcon = glyph;
     wcscpy_s(data.szTip, L"Lyra");
-    return Shell_NotifyIconW(NIM_ADD, &data) != FALSE;
+    return Shell_NotifyIconW(action, &data) != FALSE;
 }
 static LRESULT CALLBACK wndproc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
     if (message == WM_NCCREATE)
@@ -247,7 +276,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
             }
             return 0;
         }
-        if (message == taskbar_created && tray_menu) add_tray();
+        if (message == taskbar_created && tray_menu) set_tray_icon(NIM_ADD, tray_icon);
         if (message == WM_SETTINGCHANGE || message == WM_THEMECHANGED) event("theme", {}, theme());
         if (message == WM_CLOSE || (message == WM_ENDSESSION && wp)) { event("quit"); return 0; }
     }
@@ -494,7 +523,8 @@ uint64_t lyra_host_pump(uint32_t ms, uint8_t *out, size_t cap) {
 
 static int set_tray(const string &value) {
     auto lines = split(value, '\n');
-    if (lines.front().rfind("style=", 0) != 0) return LYRA_FAILED;
+    const auto &style = lines.front();
+    if (style != "style=0" && style != "style=1" && style != "style=2") return LYRA_FAILED;
     HMENU menu = CreatePopupMenu();
     if (!menu) return LYRA_FAILED;
     std::vector<string> items;
@@ -505,7 +535,14 @@ static int set_tray(const string &value) {
         items.push_back(parts[0]);
         AppendMenuW(menu, MF_STRING | (parts[2] == "1" ? MF_ENABLED : MF_GRAYED), items.size(), wide(parts[1]).c_str());
     }
-    if (!tray_menu && !add_tray()) { DestroyMenu(menu); return LYRA_UNSUPPORTED; }
+    HICON glyph = make_tray_icon(style == "style=1" || (style == "style=0" && theme() == "dark"));
+    if (!glyph || !set_tray_icon(tray_menu ? NIM_MODIFY : NIM_ADD, glyph)) {
+        if (glyph) DestroyIcon(glyph);
+        DestroyMenu(menu);
+        return LYRA_UNSUPPORTED;
+    }
+    if (tray_icon) DestroyIcon(tray_icon);
+    tray_icon = glyph;
     if (tray_menu) DestroyMenu(tray_menu);
     tray_menu = menu;
     tray_items = std::move(items);
@@ -636,7 +673,11 @@ int32_t lyra_host_call(const uint8_t *op, size_t on, const uint8_t *target, size
         if (windows.count(id)) return LYRA_FAILED;
         scripts[id] = value;
     } else if (name == "open") return open_window(id, value);
-    else if (name == "exit") { exiting = true; windows.clear(); }
+    else if (name == "exit") {
+        exiting = true;
+        windows.clear();
+        if (tray_icon) { set_tray_icon(NIM_DELETE, tray_icon); DestroyIcon(tray_icon); tray_icon = nullptr; }
+    }
     else if (name == "tray") return set_tray(value);
     else if (name == "shortcut") return shortcut(id, value);
     else if (name == "shortcut_clear") {
