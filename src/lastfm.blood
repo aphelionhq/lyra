@@ -1,0 +1,425 @@
+/// Last.fm account and playback worker. The main thread owns the browser and keychain.
+namespace lyra
+
+const LASTFM_ENDPOINT: str = "https://ws.audioscrobbler.com/2.0/"
+const LASTFM_SECOND: u64 = 1_000_000_000
+const LASTFM_UNAVAILABLE: str = "Last.fm API credentials are not configured"
+const LASTFM_DISABLED: str = "Last.fm was disabled"
+const LASTFM_KEYCHAIN_ERROR: str = "Could not access the Last.fm keychain entry"
+
+pub enum LastFmInput {
+    Configure { enabled: bool, percent: u8 },
+    Player(PlayerState),
+    Credentials(Option<LastFmCredentials>),
+    NewPlayback,
+    Authenticate,
+    SignOut,
+    HostResult { ok: bool, key: Option<str> },
+}
+
+pub enum LastFmOutput {
+    ReadSession,
+    WriteSession(Option<str>),
+    Browser(str),
+    Status { signed_in: bool, message: Option<str> },
+}
+
+pub struct LastFmCredentials { priv key: str, priv secret: str }
+
+pub fn lastfm_credentials() -> Option<LastFmCredentials> needs { std.sys.Env } {
+    let key = (std.sys.Env.var("LYRA_LASTFM_API_KEY") ?? "").trim().clone()
+    let secret = (std.sys.Env.var("LYRA_LASTFM_API_SECRET") ?? "").trim().clone()
+    if key.is_empty() || secret.is_empty() { return .None }
+    .Some(LastFmCredentials { key: move key, secret: move secret })
+}
+
+pub fn lastfm_available() -> bool needs { std.sys.Env } { lastfm_credentials().is_some() }
+
+fn lastfm_signature(params: std.url.QueryParams, secret: str) -> str {
+    let keys: Vec<str> = []
+    for pair in params.entries() { keys.push(pair.key.clone()) }
+    keys.sort()
+    let input = std.bytes.Bytes.new()
+    for key in keys {
+        input.push_str(key)
+        if params.get(key) is .Some(v) { input.push_str(v) }
+    }
+    input.push_str(secret)
+    // Required by Last.fm's legacy signing protocol, not used for transport or storage.
+    let digest = std.crypto.md5(input.view_of())
+    input.zeroize()
+    std.enc.hex_str(digest)
+}
+
+enum LastFmError { Code(u64), Failed(str), Canceled }
+
+fn LastFmError.message(error: LastFmError) -> str {
+    match error { .Code(n) => "Last.fm API error $n", .Failed(reason) => reason.clone(), .Canceled => "Last.fm sign-in was canceled" }
+}
+
+fn lastfm_request(endpoint: str, method: str, mut params: std.url.QueryParams, credentials: LastFmCredentials, session: str) -> http.ClientRequest fails { LastFmError } {
+    params.set("method", method)
+    params.set("api_key", credentials.key)
+    if !session.is_empty() { params.set("sk", session) }
+    let signature = lastfm_signature(params, credentials.secret)
+    params.set("api_sig", signature)
+    params.set("format", "json")
+    let req = http.ClientRequest.post(endpoint).with_text_body(params.to_str()).with_timeout(http.ClientTimeout { total_ms: 15_000 })
+    let req = req.with_header("User-Agent", "Lyra/$VERSION (https://github.com/aphelionhq/lyra)") ?? fail .Failed("Could not initialize the Last.fm HTTP client")
+    req.with_header("Content-Type", "application/x-www-form-urlencoded") ?? fail .Failed("Could not initialize the Last.fm HTTP client")
+}
+
+fn lastfm_code(response: http.ClientResponse) -> u64 {
+    std.json.Cursor.new(response.bytes()).u64_or("error", 0) ?? 0
+}
+
+fn lastfm_body(response: http.ClientResponse, code: u64) -> Vec<u8> fails { LastFmError } {
+    if code != 0 { fail .Code(code) }
+    if !response.is_ok() { fail .Failed("Last.fm returned an HTTP error") }
+    response.json<std.json.Value>() ?? fail .Failed("Last.fm returned invalid JSON")
+    // Keep the original bytes for token/session extraction. Never show the decoded body.
+    response.bytes().to_vec()
+}
+
+struct LastFmPlayback {
+    id: str
+    elapsed: u64
+    playing_since: Option<u64>
+    timestamp: Option<u64>
+    scrobbled: bool
+}
+
+fn LastFmPlayback.empty() -> LastFmPlayback { LastFmPlayback { id: "", elapsed: 0, playing_since: .None, timestamp: .None, scrobbled: false } }
+
+fn lastfm_eligible(state: PlayerState) -> bool {
+    let .Some(song) = state.video_details else { return false }
+    state.has_full_metadata && song.duration_seconds >= 30 && !song.id.is_empty() && !song.title.trim().is_empty() && !song.author.trim().is_empty()
+}
+
+fn LastFmPlayback.update(mut p: LastFmPlayback, state: PlayerState, now: u64, timestamp: u64) -> bool {
+    let id = if state.video_details is .Some(song) { song.id.clone() } else { "" }
+    if id != p.id {
+        p = LastFmPlayback.empty()
+        p.id = move id
+    }
+    if lastfm_eligible(state) && state.track_state == PLAYING && !state.ad_playing {
+        if p.playing_since.is_none() { p.playing_since = .Some(now) }
+        if p.timestamp.is_none() {
+            p.timestamp = .Some(timestamp)
+            return true
+        }
+    } else if p.playing_since is .Some(at) {
+        p.elapsed += std.u64.saturating_sub(now, at)
+        p.playing_since = .None
+    }
+    false
+}
+
+fn lastfm_due(p: LastFmPlayback, state: PlayerState, percent: u8) -> Option<u64> {
+    if p.scrobbled || state.track_state != PLAYING || state.ad_playing || !lastfm_eligible(state) { return .None }
+    let .Some(song) = state.video_details else { return .None }
+    let .Some(start) = p.playing_since else { return .None }
+    if song.id != p.id { return .None }
+    let seconds = std.num.min((song.duration_seconds.to_u64() * std.num.clamp(percent, 50, 100).to_u64() + 50) / 100, 240)
+    .Some(start + std.u64.saturating_sub(seconds * LASTFM_SECOND, p.elapsed))
+}
+
+fn lastfm_track(song: VideoDetails) -> std.url.QueryParams {
+    let params = std.url.QueryParams.new()
+    params.set("artist", song.author)
+    params.set("track", song.title)
+    params.set("duration", "${song.duration_seconds}")
+    if song.album is .Some(album) { params.set("album", album) }
+    params
+}
+
+@derive(Copy)
+enum LastFmHostRequest { Idle, Reading, Opening, Saving, Deleting }
+
+struct LastFmWorker {
+    enabled: bool
+    percent: u8
+    state: PlayerState
+    playback: LastFmPlayback
+    signed_in: bool
+    message: Option<str>
+    session: str
+    rejected: bool
+    suspended: bool
+    auth_until: u64
+    poll_at: u64
+    token: str
+    host: LastFmHostRequest
+    auth_requested: bool
+    signout_requested: bool
+    read_requested: bool
+    now_playing: bool
+    revision: u64
+}
+
+fn lastfm_emit(output: std.sync.Channel<LastFmOutput>, move message: LastFmOutput) needs { HostWake } {
+    if output.send(move message).is_ok() { HostWake.wake() }
+}
+
+fn LastFmWorker.status(mut w: LastFmWorker, output: std.sync.Channel<LastFmOutput>, signed_in: bool, message: Option<str>) needs { HostWake } {
+    if w.signed_in == signed_in && w.message == message { return }
+    w.signed_in = signed_in
+    w.message = message.clone()
+    lastfm_emit(output, .Status { signed_in, message: message.clone() })
+}
+
+fn LastFmWorker.reset_auth(mut w: LastFmWorker) {
+    w.auth_until = 0
+    w.poll_at = 0
+    w.token = ""
+}
+
+fn LastFmWorker.handle(mut w: LastFmWorker, msg: LastFmInput, output: std.sync.Channel<LastFmOutput>) needs { std.sys.Clock, HostWake } {
+    match msg {
+        .Configure { enabled, percent } => {
+            w.percent = percent
+            if enabled == w.enabled { return }
+            w.enabled = enabled
+            w.revision += 1
+            if enabled { w.read_requested = !w.rejected }
+            else {
+                w.read_requested = false
+                w.auth_requested = false
+                w.session = ""
+                w.playback = LastFmPlayback.empty()
+                w.now_playing = false
+                w.reset_auth()
+                w.status(output, false, .None)
+            }
+        },
+        .Player(next) => {
+            if w.session != "" {
+                let was = w.playback.id.clone()
+                let now = std.sys.Clock.now()
+                let fresh = w.playback.update(next, now, lastfm_timestamp())
+                w.now_playing = if w.playback.id == was { w.now_playing || fresh } else { fresh }
+            }
+            w.state = next.clone()
+        },
+        .Credentials(_) => {},
+        .NewPlayback => {
+            w.playback = LastFmPlayback.empty()
+            w.now_playing = false
+        },
+        .Authenticate => {
+            if !w.enabled { w.status(output, false, .Some(LASTFM_DISABLED)) }
+            else if !w.signed_in && w.auth_until == 0 && !w.signout_requested { w.auth_requested = true }
+        },
+        .SignOut => {
+            if w.host is .Deleting || w.signout_requested { return }
+            w.revision += 1
+            w.rejected = true
+            w.signout_requested = true
+            w.auth_requested = false
+            w.read_requested = false
+            w.session = ""
+            w.playback = LastFmPlayback.empty()
+            w.now_playing = false
+            w.reset_auth()
+            w.status(output, false, .Some("Signing out of Last.fm"))
+        },
+        .HostResult { ok, key } => {
+            let pending = w.host
+            w.host = .Idle
+            match pending {
+                .Reading if w.enabled && !w.rejected && !w.signout_requested => {
+                    if !ok { w.status(output, false, .Some("Could not read the Last.fm session from the keychain")) }
+                    else {
+                        w.session = key.clone() ?? ""
+                        if !w.session.is_empty() { w.auth_requested = false }
+                        w.status(output, !w.session.is_empty(), .None)
+                    }
+                },
+                .Opening if w.auth_until != 0 => {
+                    if ok { w.poll_at = std.sys.Clock.now() + 3 * LASTFM_SECOND }
+                    else {
+                        w.reset_auth()
+                        w.status(output, false, .Some("Could not open the Last.fm authorization page"))
+                    }
+                },
+                .Saving if w.enabled && !w.signout_requested => {
+                    if ok && w.auth_until != 0 {
+                        w.rejected = false
+                        w.status(output, true, .None)
+                    } else {
+                        w.session = ""
+                        if !ok { w.status(output, false, .Some(LASTFM_KEYCHAIN_ERROR)) }
+                    }
+                    w.reset_auth()
+                },
+                .Deleting => { w.status(output, false, .Some(if ok { "Signed out of Last.fm" } else { LASTFM_KEYCHAIN_ERROR })) },
+                _ => {},
+            }
+        },
+    }
+}
+
+fn lastfm_timestamp() -> u64 needs { std.sys.Clock } { std.num.max(std.time.wall_ns(), 0).to_u64() / LASTFM_SECOND }
+
+fn lastfm_call(mut w: LastFmWorker, input: std.sync.Channel<LastFmInput>, output: std.sync.Channel<LastFmOutput>, endpoint: str, method: str, mut params: std.url.QueryParams, credentials: LastFmCredentials, with_session: bool) -> Vec<u8> needs { http.Client, std.sys.Clock, HostWake } fails { LastFmError } {
+    let revision = w.revision
+    let req = lastfm_request(endpoint, method, mut params, credentials, if with_session { w.session.clone() } else { "" })?
+    let last = LastFmError.Failed("Last.fm request failed")
+    for attempt in 0..5 {
+        if w.suspended { fail .Code(26) }
+        if w.revision != revision || input.is_closed() { fail .Canceled }
+        if w.auth_until != 0 && std.sys.Clock.now() >= w.auth_until { fail .Failed("Last.fm authorization timed out") }
+        let response = http.Client.execute(req) ?? fail .Failed("Last.fm request failed")
+        while input.try_recv() is .Ok(msg) { w.handle(msg, output) }
+        if w.revision != revision || input.is_closed() { fail .Canceled }
+        let code = lastfm_code(response)
+        if code == 26 { w.suspended = true }
+        if code == 9 || code == 14 || code == 26 { fail .Code(code) }
+        let status = response.status
+        if status == 429 || (status >= 500 && status < 600) || code == 8 || code == 11 || code == 16 || code == 29 {
+            last = if code == 0 { .Failed("Last.fm service is temporarily unavailable") } else { .Code(code) }
+            if attempt < 4 {
+                let header = response.header("Retry-After") ?? ""
+                let delay = std.num.min(std.num.parse_u64(header) ?? (1u64 << attempt.to_u32()), 60)
+                let end = std.sys.Clock.now() + delay * LASTFM_SECOND
+                loop {
+                    let until = if w.auth_until != 0 { std.num.min(w.auth_until, end) } else { end }
+                    let now = std.sys.Clock.now()
+                    if now >= until { break }
+                    match input.recv_timeout(until - now) {
+                        .Ok(msg) => w.handle(msg, output),
+                        .Err(_) => break,
+                    }
+                    if w.revision != revision { fail .Canceled }
+                }
+            }
+        } else { return lastfm_body(response, code)? }
+    }
+    fail move last
+}
+
+fn LastFmWorker.auth_error(mut w: LastFmWorker, output: std.sync.Channel<LastFmOutput>, error: LastFmError) needs { HostWake } {
+    w.reset_auth()
+    if !(error is .Canceled) && w.enabled && !w.signout_requested { w.status(output, false, .Some(error.message())) }
+}
+
+/// Worker. Send HostResult exactly once for each ReadSession, WriteSession or Browser request.
+/// Keychain entry name: lastfm. WriteSession(None) deletes it. Do not log request payloads.
+pub fn lastfm_run(input: std.sync.Channel<LastFmInput>, output: std.sync.Channel<LastFmOutput>) needs { http.Client, std.sys.Clock, HostWake } {
+    lastfm_run_at(input, output, LASTFM_ENDPOINT)
+}
+
+fn lastfm_run_at(input: std.sync.Channel<LastFmInput>, output: std.sync.Channel<LastFmOutput>, endpoint: str) needs { http.Client, std.sys.Clock, HostWake } {
+    let credentials: Option<LastFmCredentials> = .None
+    let w = LastFmWorker {
+        enabled: false, percent: 50, state: PlayerState.empty(), playback: LastFmPlayback.empty(), signed_in: false, message: .None,
+        session: "", rejected: false, suspended: false, auth_until: 0, poll_at: 0, token: "", host: .Idle,
+        auth_requested: false, signout_requested: false, read_requested: false, now_playing: false, revision: 0,
+    }
+    loop {
+        while input.try_recv() is .Ok(msg) {
+            if msg is .Credentials(c) { credentials = c.clone() } else { w.handle(msg, output) }
+        }
+        if input.is_closed() { return }
+        let now = std.sys.Clock.now()
+        let next: Option<u64> = .None
+        if w.host is .Idle {
+            if w.signout_requested {
+                w.signout_requested = false
+                w.host = .Deleting
+                lastfm_emit(output, .WriteSession(.None))
+            } else if w.enabled {
+                if credentials is .Some(c) {
+                    next = w.poll(input, output, endpoint, c, now)
+                } else { w.status(output, false, .Some(LASTFM_UNAVAILABLE)) }
+            }
+        }
+        if next is .Some(at) {
+            let left = std.u64.saturating_sub(at, std.sys.Clock.now())
+            if left == 0 { continue }
+            if input.recv_timeout(left) is .Ok(msg) {
+                if msg is .Credentials(c) { credentials = c.clone() } else { w.handle(msg, output) }
+            }
+        } else {
+            let msg = input.recv() ?? return
+            if msg is .Credentials(c) { credentials = c.clone() } else { w.handle(msg, output) }
+        }
+    }
+}
+
+fn LastFmWorker.poll(mut w: LastFmWorker, input: std.sync.Channel<LastFmInput>, output: std.sync.Channel<LastFmOutput>, endpoint: str, credentials: LastFmCredentials, now: u64) -> Option<u64> needs { http.Client, std.sys.Clock, HostWake } {
+    if w.suspended {
+        w.status(output, w.signed_in, .Some("Last.fm API error 26"))
+        return .None
+    }
+    if w.read_requested {
+        w.read_requested = false
+        w.host = .Reading
+        lastfm_emit(output, .ReadSession)
+        return .None
+    }
+    if w.auth_requested {
+        w.auth_requested = false
+        w.auth_until = now + 180 * LASTFM_SECOND
+        w.status(output, false, .Some("Approve Lyra in your browser to sign in"))
+        let params = std.url.QueryParams.new()
+        let response: Result<Vec<u8>, LastFmError> = try lastfm_call(mut w, input, output, endpoint, "auth.getToken", mut params, credentials, false)
+        match response {
+            .Ok(body) => {
+                let token = std.json.Cursor.new(body).str_or("token", "") ?? ""
+                if token.is_empty() { w.auth_error(output, .Failed("Last.fm did not return an authorization token")) }
+                else {
+                    let query = std.url.QueryParams.new()
+                    query.set("api_key", credentials.key)
+                    query.set("token", token)
+                    w.token = move token
+                    w.host = .Opening
+                    lastfm_emit(output, .Browser("https://www.last.fm/api/auth/?${query.to_str()}"))
+                }
+            },
+            .Err(error) => w.auth_error(output, error),
+        }
+        return .Some(now)
+    }
+    if w.auth_until != 0 {
+        if now >= w.auth_until {
+            w.auth_error(output, .Failed("Last.fm authorization timed out"))
+        } else if now >= w.poll_at {
+            let params = std.url.QueryParams.new()
+            params.set("token", w.token)
+            let response: Result<Vec<u8>, LastFmError> = try lastfm_call(mut w, input, output, endpoint, "auth.getSession", mut params, credentials, false)
+            match response {
+                .Ok(body) => {
+                    let root = std.json.Cursor.new(body)
+                    let key: Option<str> = try { root.field("session")?.str_or("key", "")? }
+                    if key is .Some(key) && !key.is_empty() {
+                        w.session = key.clone()
+                        w.host = .Saving
+                        lastfm_emit(output, .WriteSession(.Some(key.clone())))
+                    } else { w.auth_error(output, .Failed("Last.fm did not return a session key")) }
+                },
+                .Err(.Code(14)) => { w.poll_at = std.sys.Clock.now() + 3 * LASTFM_SECOND },
+                .Err(error) => w.auth_error(output, error),
+            }
+        }
+        return if w.auth_until == 0 || !(w.host is .Idle) { .Some(now) } else { .Some(std.num.min(w.auth_until, w.poll_at)) }
+    }
+    if w.session.is_empty() { return .None }
+    let fresh = w.playback.update(w.state, now, lastfm_timestamp())
+    let due = lastfm_due(w.playback, w.state, w.percent)
+    let now_playing = fresh || w.now_playing
+    if !now_playing && (due ?? std.u64.MAX) > now { return due }
+    let .Some(song) = w.state.video_details else { return .None }
+    let params = lastfm_track(song)
+    let method = "track.updateNowPlaying"
+    w.now_playing = false
+    if !now_playing {
+        method = "track.scrobble"
+        w.playback.scrobbled = true
+        params.set("timestamp", "${w.playback.timestamp ?? lastfm_timestamp()}")
+    }
+    let response: Result<Vec<u8>, LastFmError> = try lastfm_call(mut w, input, output, endpoint, method, mut params, credentials, true)
+    if response is .Err(.Code(9)) { w.handle(.SignOut, output) }
+    if response is .Err(.Code(26)) { w.status(output, true, .Some("Last.fm API error 26")) }
+    .Some(now)
+}

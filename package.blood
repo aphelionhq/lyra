@@ -4,6 +4,17 @@ Package {
     toolchain: "0.0.30"
     src: "src"
     entry: "lyra.main"
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "crypto.awslc", source: .Blood, caps: [.Random], allow_ffi: true }
+        Dep { name: "tls.awslc", source: .Blood, caps: [.Fs, .Random], allow_ffi: true }
+        Dep { name: "semver", source: .Blood }
+    ]
+    grants: [
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["tls.awslc", "tls"], source: .Blood, caps: [.Fs] }
+    ]
     ffi: Ffi {
         symbols: ["lyra_host_*"]
         common: Link { include_dirs: ["native"] }

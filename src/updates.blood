@@ -1,0 +1,58 @@
+/// Checks for releases without downloading or installing them.
+namespace lyra
+
+pub layer IntegrationHttps = { crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Live }
+
+const UPDATE_ENDPOINT: str = "https://api.github.com/repos/aphelionhq/lyra/releases/latest"
+const RELEASE_REPO: str = "https://github.com/aphelionhq/lyra/"
+
+@derive(std.Json, Eq)
+pub struct UpdateInfo {
+    current: str
+    latest: Option<str>
+    available: bool
+    url: Option<str>
+}
+
+pub struct UpdateResult {
+    id: u64
+    info: Result<UpdateInfo, UpdateError>
+    browser: Option<str>
+}
+
+pub struct UpdateError { message: str }
+
+@derive(std.Json)
+struct UpdateRelease { tag_name: str, html_url: str }
+
+fn release_info(current: str, release: Option<UpdateRelease>) -> UpdateInfo fails { UpdateError } {
+    let .Some(r) = release else { return UpdateInfo { current: current.clone(), latest: .None, available: false, url: .None } }
+    let tag = if r.tag_name.starts_with("v") { r.tag_name[1..r.tag_name.len()].clone() } else { r.tag_name.clone() }
+    let latest = semver.Version.parse(tag) catch { semver.Error { .. } => fail UpdateError { message: "invalid release version" } }
+    let installed = semver.Version.parse(current) catch { semver.Error { .. } => fail UpdateError { message: "invalid current version" } }
+    let canonical = std.url.parse(r.html_url) ?? fail UpdateError { message: "release URL is outside the Lyra repository" }
+    if !r.html_url.starts_with(RELEASE_REPO) || !canonical.href().starts_with(RELEASE_REPO) {
+        fail UpdateError { message: "release URL is outside the Lyra repository" }
+    }
+    UpdateInfo { current: current.clone(), latest: .Some(latest.to_str()), available: latest.cmp_precedence(installed) == .Greater, url: .Some(r.html_url.clone()) }
+}
+
+fn update_at(endpoint: str, current: str) -> UpdateInfo needs { http.Client } fails { UpdateError } {
+    let req = http.ClientRequest.get(endpoint).with_timeout(http.ClientTimeout { total_ms: 10_000 })
+    let req = req.with_header("User-Agent", "Lyra/$current") ?? fail UpdateError { message: "Could not initialize the update request" }
+    let response = http.Client.execute(req) ?? fail UpdateError { message: "Update request failed" }
+    if response.status == 404 { return release_info(current, .None)? }
+    if !response.is_ok() { fail UpdateError { message: "GitHub returned ${response.status}" } }
+    let release = response.json<UpdateRelease>() ?? fail UpdateError { message: "GitHub returned invalid release JSON" }
+    release_info(current, .Some(release))?
+}
+
+/// Run on a task with IntegrationHttps installed. Main thread drains results and opens `browser`.
+pub fn check_update(id: u64, open: bool, results: std.sync.Channel<UpdateResult>) needs { http.Client, HostWake } {
+    let info: Result<UpdateInfo, UpdateError> = try update_at(UPDATE_ENDPOINT, VERSION)
+    let browser: Option<str> = match info {
+        .Ok(r) if open && r.available => r.url.clone(),
+        _ => .None,
+    }
+    if results.send(UpdateResult { id: id, info: move info, browser: move browser }).is_ok() { HostWake.wake() }
+}
