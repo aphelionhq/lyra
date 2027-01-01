@@ -70,14 +70,14 @@ static wstring wide(const string &s) {
     if (s.empty() || s.size() > INT_MAX) return {};
     int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), static_cast<int>(s.size()), nullptr, 0);
     wstring out(n, L'\0');
-    if (n) MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), static_cast<int>(s.size()), out.data(), n);
+    if (n) MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), static_cast<int>(s.size()), &out[0], n);
     return out;
 }
 static string utf8(const wstring &s) {
     if (s.empty() || s.size() > INT_MAX) return {};
     int n = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, s.data(), static_cast<int>(s.size()), nullptr, 0, nullptr, nullptr);
     string out(n, '\0');
-    if (n) WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, s.data(), static_cast<int>(s.size()), out.data(), n, nullptr, nullptr);
+    if (n) WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, s.data(), static_cast<int>(s.size()), &out[0], n, nullptr, nullptr);
     return out;
 }
 static wstring take(LPWSTR p) { wstring s = p ? p : L""; CoTaskMemFree(p); return s; }
@@ -583,7 +583,7 @@ static bool launch() {
     startup.cb = sizeof(startup);
     PROCESS_INFORMATION p{};
     wstring command = L"\"" + exe + L"\" --lyra-native-restart";
-    if (!CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, &p)) return false;
+    if (!CreateProcessW(exe.c_str(), &command[0], nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, &p)) return false;
     CloseHandle(p.hProcess);
     CloseHandle(p.hThread);
     return true;
@@ -651,7 +651,7 @@ int32_t lyra_host_call(const uint8_t *op, size_t on, const uint8_t *target, size
         if (!dn) return CredDeleteW(key.c_str(), CRED_TYPE_GENERIC, 0) || GetLastError() == ERROR_NOT_FOUND ? LYRA_OK : LYRA_FAILED;
         CREDENTIALW credential{};
         credential.Type = CRED_TYPE_GENERIC;
-        credential.TargetName = key.data();
+        credential.TargetName = &key[0];
         credential.CredentialBlobSize = static_cast<DWORD>(dn);
         credential.CredentialBlob = const_cast<BYTE *>(data);
         credential.Persist = CRED_PERSIST_LOCAL_MACHINE;

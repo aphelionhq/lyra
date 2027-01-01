@@ -9,14 +9,16 @@ pub shareable extern service CompanionBonjour {
     fn free(handle: u64) = "DNSServiceRefDeallocate"
 }
 
+// Test the target directly: the compiler then drops the macOS calls on other systems. std.os.macos() does not do that.
 priv fn bonjour_start(port: u16) -> u64 needs { CompanionBonjour } {
-    if !std.os.macos() { return 0 }
+    if !(std.os.target() is .MacOs) { return 0 }
     let handle: u64 = 0
     if CompanionBonjour.register(mut handle, 0, 0, 0, c"_ytmdesktop._tcp", c"local", 0, std.os.htons(port), 0, 0, 0, 0) == 0 { handle } else { 0 }
 }
 
 priv fn bonjour_stop(handle: u64) needs { CompanionBonjour } {
-    if !std.os.macos() || handle == 0 { return }
+    if !(std.os.target() is .MacOs) { return }
+    if handle == 0 { return }
     CompanionBonjour.free(handle)
 }
 

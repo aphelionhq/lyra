@@ -57,7 +57,7 @@ uint64_t lyra_host_query(const uint8_t *name, size_t name_len, const uint8_t *ta
  *
  * CALLS: op, target, payload. Payload lines are "key=value\n". Numbers are decimal logical pixels.
  *
- * asset     path   bytes of a local page, served at lyra://app/<path> with the strict CSP of ui/*.html
+ * asset     path   bytes of a local page, served at lyra://app/<path> with the strict CSP of the ui pages
  * script    label  document-start script of the next window with that label, main frame only
  * frames    label  allowed pages, one rule per line, checked for every frame before a page loads.
  *                  Replaces the earlier list. Without a list nothing but lyra://app/ loads.
