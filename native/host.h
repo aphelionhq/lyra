@@ -98,6 +98,7 @@ uint64_t lyra_host_query(const uint8_t *name, size_t name_len, const uint8_t *ta
  * url label | bounds label ("x y width height") | flags label (words of: visible minimized maximized fullscreen)
  * screens (one "x y width height" work area per line, the first is the primary) | theme | secret name | webview (version)
  * autostart ("1" or "0")
+ * exe (absolute path of the running program, symlinks resolved. ui/ and inject/ are found from it)
  */
 #ifdef __cplusplus
 }
