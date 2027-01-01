@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Configure the Lyra desktop player and its integrations">
+  <title>Lyra Settings</title>
+  <link rel="stylesheet" href="app.css">
+  <link rel="stylesheet" href="settings.css">
+  <script src="settings.js" defer></script>
+</head>
+<body>
+  <div class="shell">
+    <aside>
+      <header class="brand"><img width="26" height="26" src="lyra.svg" alt=""><span>Lyra</span></header>
+      <nav aria-label="Settings sections">
+        <a href="#general" aria-current="page">General</a><a href="#appearance">Appearance</a>
+        <a href="#playback">Playback</a><a href="#integrations">Integrations</a>
+        <a href="#shortcuts">Shortcuts</a><a href="#about">About</a>
+      </nav>
+    </aside>
+    <main>
+      <h1>Settings</h1>
+      <p id="notice" role="status"></p>
+      <noscript>Settings require JavaScript.</noscript>
+      <section id="general" aria-labelledby="general-head"><h2 id="general-head">General</h2></section>
+      <section id="appearance" aria-labelledby="appearance-head" hidden><h2 id="appearance-head">Appearance</h2></section>
+      <section id="playback" aria-labelledby="playback-head" hidden><h2 id="playback-head">Playback</h2></section>
+      <section id="integrations" aria-labelledby="integrations-head" hidden>
+        <h2 id="integrations-head">Integrations</h2>
+        <div class="group" id="companion">
+          <h3>Companion server</h3>
+          <div class="row">
+            <div><label for="authorize">Allow a new companion</label><small>Opens a temporary authorization window for one app</small></div>
+            <input type="checkbox" id="authorize" disabled>
+          </div>
+          <div class="group token-group"><h3>Authorized companions</h3><p id="token-status" class="muted"></p><ul id="tokens"></ul></div>
+        </div>
+        <div class="group" id="discord"><h3>Discord</h3></div>
+        <div class="group" id="lastfm">
+          <h3>Last.fm</h3>
+          <div class="row" id="lastfm-account" hidden>
+            <p id="lastfm-account-status">Not signed in</p>
+            <button type="button" id="lastfm-auth">Authorize in browser</button>
+            <button type="button" id="lastfm-out" hidden>Sign out</button>
+          </div>
+        </div>
+      </section>
+      <section id="shortcuts" aria-labelledby="shortcuts-head" hidden>
+        <h2 id="shortcuts-head">Shortcuts</h2>
+        <p class="section-note muted" id="record-help">Focus a field and press a shortcut. Backspace clears it, Escape cancels.</p>
+      </section>
+      <section id="about" aria-labelledby="about-head" hidden>
+        <h2 id="about-head">About</h2>
+        <dl><div class="row"><dt>Lyra version</dt><dd id="version">Not loaded</dd></div><div class="row"><dt>Platform</dt><dd id="platform">Not loaded</dd></div><div class="row"><dt>WebView</dt><dd id="webview">Not loaded</dd></div></dl>
+        <div class="row"><p id="update-status" role="status" class="muted">Check GitHub for a newer release</p><button id="update" type="button">Check for updates</button></div>
+        <div class="group" id="developer">
+          <h3>Developer</h3>
+          <div class="row"><p class="muted">Restart to apply developer tools and startup settings</p><button id="restart" type="button">Restart Lyra</button></div>
+        </div>
+      </section>
+    </main>
+  </div>
+</body>
+</html>

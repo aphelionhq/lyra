@@ -1,0 +1,57 @@
+/* Hallmark: Lyra companion access, pairing code as the focal point. */
+/* The request, code and decision stay distinct without nested panels. */
+:root {
+  color-scheme: dark;
+  --ink: #0a0a0a;
+  --ivory: #f5efe4;
+  --red: #e3242f;
+  --muted: #bcb4aa;
+  --rule: #5b5550;
+  --hover: #292622;
+  --face: system-ui, sans-serif;
+}
+html, body { overflow-x: clip; }
+body {
+  margin: 0;
+  background: var(--ink);
+  color: var(--ivory);
+  font: 14px/1.45 var(--face);
+}
+main { max-width: 416px; margin-inline: auto; padding: 24px 24px 20px; }
+h1 { margin: 0 0 8px; font-size: 24px; line-height: 1.2; overflow-wrap: break-word; min-width: 0; }
+p { margin: 0; color: var(--muted); }
+strong { color: var(--ivory); overflow-wrap: anywhere; unicode-bidi: isolate; }
+.comparison { margin-top: 16px; padding: 12px 0; border-block: 1px solid var(--rule); }
+output {
+  display: block;
+  margin-top: 4px;
+  border-inline-start: 4px solid var(--red);
+  padding-inline-start: 12px;
+  color: var(--ivory);
+  font-size: 36px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: .14em;
+  line-height: 1.1;
+}
+#status { margin-top: 8px; min-height: 20px; }
+.actions { display: flex; justify-content: flex-end; gap: 12px; margin-top: 8px; }
+button {
+  min-width: 88px;
+  min-height: 40px;
+  padding: 0 16px;
+  border: 1px solid var(--rule);
+  border-radius: 4px;
+  background: var(--ink);
+  color: var(--ivory);
+  font: 650 14px var(--face);
+  cursor: pointer;
+}
+button:hover:not(:disabled) { background: var(--hover); }
+#allow { background: var(--ivory); color: var(--ink); border-color: var(--ivory); }
+#allow:hover:not(:disabled) { background: var(--muted); }
+button:focus-visible { outline: 2px solid var(--ivory); outline-offset: 3px; }
+button:disabled { opacity: .55; cursor: default; }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none; transition: none; }
+}

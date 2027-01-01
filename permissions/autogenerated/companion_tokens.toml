@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-companion-tokens"
+description = "Enables the companion_tokens command without any pre-configured scope."
+commands.allow = ["companion_tokens"]
+
+[[permission]]
+identifier = "deny-companion-tokens"
+description = "Denies the companion_tokens command without any pre-configured scope."
+commands.deny = ["companion_tokens"]

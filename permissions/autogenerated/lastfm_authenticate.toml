@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-lastfm-authenticate"
+description = "Enables the lastfm_authenticate command without any pre-configured scope."
+commands.allow = ["lastfm_authenticate"]
+
+[[permission]]
+identifier = "deny-lastfm-authenticate"
+description = "Denies the lastfm_authenticate command without any pre-configured scope."
+commands.deny = ["lastfm_authenticate"]

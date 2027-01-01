@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Companion access</title>
+  <link rel="stylesheet" href="authorize.css">
+  <script src="authorize.js" defer></script>
+</head>
+<body>
+  <main>
+    <h1>Allow companion access?</h1>
+    <p><strong id="app-name" dir="auto">A companion app</strong> wants to read and control playback in Lyra.</p>
+    <div class="comparison">
+      <p id="comparison-label">Match this code in the companion app.</p>
+      <output id="pairing-code" aria-labelledby="comparison-label">····</output>
+    </div>
+    <p id="status" role="status"></p>
+    <div class="actions">
+      <button id="deny" type="button" disabled>Deny</button>
+      <button id="allow" type="button" disabled>Allow</button>
+    </div>
+  </main>
+</body>
+</html>
