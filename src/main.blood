@@ -36,6 +36,12 @@ priv layer NativeCoreHost: CoreHost needs { Host } {
     }
 }
 
+priv enum IntegrationAction {
+    Authenticate,
+    SignOut,
+    Update { id: u64, sender: str, open: bool },
+}
+
 pub struct App {
     config: ConfigStore
     player: PlayerState
@@ -51,6 +57,10 @@ pub struct App {
     main_bounds_end: u64
     mini_bounds_end: u64
     progress: str
+    lastfm_available: bool
+    new_playback: bool
+    integration_action: Option<IntegrationAction>
+    update_sender: Option<str>
 }
 
 pub fn App.new(move config: ConfigStore) -> App {
@@ -60,6 +70,7 @@ pub fn App.new(move config: ConfigStore) -> App {
             shortcuts_failed: [], last_fm_signed_in: false, last_fm_status: .None, ytm_status: "loading",
         },
         signing_in: false, premium_redirected: false, recovered: false, done: false, pending_link: .None,
+        lastfm_available: false, new_playback: false, integration_action: .None, update_sender: .None,
         link_end: 0, pending_url: .None, url_end: 0, main_bounds_end: 0, mini_bounds_end: 0, progress: "",
     }
 }
@@ -181,8 +192,8 @@ priv fn handle_remote(mut app: App, move event: RemoteEvent, sender: str, now: u
             app.player.has_full_metadata = full
         },
         .Store { queue, like, volume, muted, ad } => { let _ = player_apply_store(mut app.player, move queue, like, volume, muted, ad) },
-        // Integration insertion point in run_app forwards validated one-off events as well as snapshots.
-        .NewPlayback | .PlaylistCreated { .. } | .PlaylistDeleted { .. } | .Playlists { .. } => {},
+        .NewPlayback => { app.new_playback = true },
+        .PlaylistCreated { .. } | .PlaylistDeleted { .. } | .Playlists { .. } => {},
     }
 }
 
@@ -224,7 +235,7 @@ priv fn do_command(mut app: App, label: str, sender: str, command: str, args: st
             let os = if std.os.macos() { "macos" } else if std.os.windows() { "windows" } else { "linux" }
             let out = std.json.object()
             out.push("version", json_str(VERSION)); out.push("os", json_str(os)); out.push("webview", json_str(CoreHost.query("webview", "")))
-            out.push("lastFmAvailable", .Bool { value: false })
+            out.push("lastFmAvailable", .Bool { value: app.lastfm_available })
             return out.finish()
         },
         "restart" => {
@@ -252,6 +263,21 @@ priv fn page_message(mut app: App, label: str, sender: str, body: str, now: u64)
     if !command_allowed(label, sender, command) { reply(label, sender, id, false, json_str("command not allowed")); return }
     let args = field(req, "payload")
     if !args.is_object() { reply(label, sender, id, false, json_str("invalid arguments")); return }
+    if command == "check_update" {
+        if app.update_sender.is_some() {
+            reply(label, sender, id, false, json_str("update check already running"))
+            return
+        }
+        let open = field(args, "open").as_bool() ?? false
+        app.update_sender = .Some(sender.clone())
+        app.integration_action = .Some(.Update { id: id, sender: sender.clone(), open: open })
+        return
+    }
+    if command == "lastfm_authenticate" || command == "lastfm_sign_out" {
+        app.integration_action = .Some(if command == "lastfm_authenticate" { .Authenticate } else { .SignOut })
+        reply(label, sender, id, true, .Null)
+        return
+    }
     let value = do_command(mut app, label, sender, command, args, now) catch {
         BridgeError { message } => { reply(label, sender, id, false, json_str(message)); return },
     }
@@ -434,9 +460,9 @@ priv fn update_desktop(mut app: App, previous: Config, prior_player: PlayerState
     if progress != app.progress { desktop_call("progress", "main", progress); app.progress = move progress }
 }
 
-pub fn run_app(mut app: App, css_paths: Option<view std.sync.Channel<Option<str>>> = .None, css_changes: Option<view std.sync.Channel<str>> = .None) needs { CoreHost, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
-    // Integration hook: start workers here; send player/config snapshots on change below, and
-    // drain their result channel after each pump. Producers must call HostWake.wake() after send.
+priv fn run_events(mut app: App, discord: std.sync.Channel<DiscordInput>, discord_results: std.sync.Channel<bool>, lastfm: std.sync.Channel<LastFmInput>, fm_results: std.sync.Channel<LastFmOutput>, updates: std.sync.Channel<(u64, bool)>, update_results: std.sync.Channel<UpdateResult>, waker: Option<view std.sys.Waker>, css_paths: Option<view std.sync.Channel<Option<str>>> = .None, css_changes: Option<view std.sync.Channel<str>> = .None) needs { CoreHost, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let config = app.config.current.clone()
+    let notifications = Notifications.new(config.general.show_notification_on_song_change, config.playback.continue_where_you_left_off, config.state.last_url, config.state.last_video_id)
     if css_paths is .Some(paths) { let _ = paths.try_send(css_path(app.config.current)) }
     while !app.done {
         let before = app.config.current.clone()
@@ -454,9 +480,131 @@ pub fn run_app(mut app: App, css_paths: Option<view std.sync.Channel<Option<str>
                 while changes.try_recv().ok() is .Some(file) { changed = changed || path == .Some(move file) }
                 if changed { configure_player(app.config.current) }
             }
+            let current = app.config.current
+            if before.integrations.discord_presence_enabled != current.integrations.discord_presence_enabled {
+                let _ = discord.try_send(.Configure(current.integrations.discord_presence_enabled))
+                if waker is .Some(wake) { wake.wake() }
+            }
+            if before.integrations.last_fm_enabled != current.integrations.last_fm_enabled || before.lastfm != current.lastfm {
+                let _ = lastfm.try_send(.Configure { enabled: current.integrations.last_fm_enabled, percent: current.lastfm.scrobble_percent })
+            }
+            if before.general.show_notification_on_song_change != current.general.show_notification_on_song_change {
+                notifications.configure(current.general.show_notification_on_song_change, app.player)
+            }
+            if app.new_playback { app.new_playback = false; let _ = lastfm.try_send(.NewPlayback) }
+            if app.player != player {
+                let _ = discord.try_send(.Player(app.player.clone()))
+                if waker is .Some(wake) { wake.wake() }
+                let _ = lastfm.try_send(.Player(app.player.clone()))
+                if notifications.player_changed(app.player) is .Some(text) { desktop_call("notify", "", text) }
+            }
+            if app.integration_action is .Some(action) {
+                match action {
+                    .Authenticate => { let _ = lastfm.try_send(.Authenticate) },
+                    .SignOut => { let _ = lastfm.try_send(.SignOut) },
+                    .Update { id, open, .. } => { let _ = updates.try_send((id, open)) },
+                }
+                app.integration_action = .None
+            }
+            while discord_results.try_recv() is .Ok(failed) { app.memory.discord_presence_connection_failed = failed }
+            while fm_results.try_recv() is .Ok(result) {
+                if result is .Status { signed_in, message } {
+                    app.memory.last_fm_signed_in = signed_in
+                    app.memory.last_fm_status = message.clone()
+                } else { let _ = lastfm.try_send(lastfm_host_result(result)) }
+            }
+            while update_results.try_recv() is .Ok(result) {
+                if app.update_sender is .Some(sender) {
+                    match result.info {
+                        .Ok(info) => {
+                            if result.browser is .Some(url) {
+                                if CoreHost.call("browser", "", url) != 0 {
+                                    reply("settings", sender, result.id, false, json_str("could not open release page"))
+                                } else { reply("settings", sender, result.id, true, as_value(info)) }
+                            } else { reply("settings", sender, result.id, true, as_value(info)) }
+                        },
+                        .Err(error) => reply("settings", sender, result.id, false, json_str(error.message)),
+                    }
+                }
+                app.update_sender = .None
+            }
             update_desktop(mut app, before, player, memory)
         }
     }
+}
+
+priv fn lastfm_host_result(result: LastFmOutput) -> LastFmInput needs { CoreHost } {
+    match result {
+        .ReadSession => {
+            // Query ABI reports an empty value for missing or inaccessible secrets.
+            let secret = CoreHost.query("secret", "lastfm")
+            .HostResult { ok: !secret.is_empty(), key: if secret.is_empty() { .None } else { .Some(move secret) } }
+        },
+        .WriteSession(key) => .HostResult { ok: CoreHost.call("secret", "lastfm", key.clone() ?? "") == 0, key: .None },
+        .Browser(url) => {
+            let safe = if (try std.url.parse(url)) is .Ok(page) {
+                page.scheme == "https" && page.host == "www.last.fm" && page.port.is_none() && page.userinfo.is_empty() && page.path == "/api/auth/"
+            } else { false }
+            .HostResult { ok: safe && CoreHost.call("browser", "", url) == 0, key: .None }
+        },
+        .Status { .. } => .HostResult { ok: false, key: .None },
+    }
+}
+
+pub fn run_app(mut app: App, css_paths: Option<view std.sync.Channel<Option<str>>> = .None, css_changes: Option<view std.sync.Channel<str>> = .None) needs { CoreHost, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Process, std.sys.Random, std.os.Libc, HostWake, DiscordPipe, std.tasks.Tasks, http.Client } {
+    let discord = std.sync.Channel.unbounded<DiscordInput>()
+    let discord_results = std.sync.Channel.unbounded<bool>()
+    let startup = std.sync.Channel.new<std.sys.Poller>(1)
+    let lastfm = std.sync.Channel.unbounded<LastFmInput>()
+    let fm_results = std.sync.Channel.unbounded<LastFmOutput>()
+    let updates = std.sync.Channel.new<(u64, bool)>(1)
+    let update_results = std.sync.Channel.unbounded<UpdateResult>()
+    defer discord.release()
+    defer discord_results.release()
+    defer std.sync.Channel.close_drain(move startup) { move leftover => std.sys.Poll.close(mut leftover) ?? () }
+    defer lastfm.release()
+    defer fm_results.release()
+    defer updates.release()
+    defer update_results.release()
+    let options = discord_options()
+    app.lastfm_available = lastfm_available()
+    let credentials = lastfm_credentials()
+    let _ = discord.try_send(.Options(move options))
+    let _ = discord.try_send(.Configure(app.config.current.integrations.discord_presence_enabled))
+    let _ = lastfm.try_send(.Credentials(move credentials))
+    let _ = lastfm.try_send(.Configure { enabled: app.config.current.integrations.last_fm_enabled, percent: app.config.current.lastfm.scrobble_percent })
+    let poller = try std.sys.Poll.open()
+    let wake = if (move poller) is .Ok(owned) {
+        let poll = move owned
+        let w = try poll.waker(std.sys.Token { raw: 2 })
+        match startup.try_send(move poll) {
+            .Ok(()) => (move w).ok(),
+            .Err(.Full { item }) | .Err(.Closed { item }) => {
+                let failed = move item
+                std.sys.Poll.close(mut failed) ?? ()
+                if (move w) is .Ok(handle) { std.sys.Waker.release(move handle) }
+                .None
+            },
+        }
+    } else { .None }
+    if wake.is_none() { startup.close(); app.memory.discord_presence_connection_failed = app.config.current.integrations.discord_presence_enabled }
+    scope {
+        let discord_task = fork { discord_run(discord, discord_results, startup) }
+        let fm_task = fork { lastfm_run(lastfm, fm_results) }
+        let update_task = fork {
+            while updates.recv() is .Ok((id, open)) { check_update(id, open, update_results) }
+        }
+        run_events(mut app, discord, discord_results, lastfm, fm_results, updates, update_results, if wake is .Some(w) { .Some(w) } else { .None }, css_paths, css_changes)
+        // Close before joining. Wake Discord's native poller even when Discord is disabled.
+        discord.close()
+        lastfm.close()
+        updates.close()
+        if wake is .Some(w) { w.wake() }
+        discord_task.join_ok()
+        fm_task.join_ok()
+        update_task.join_ok()
+    }
+    if (move wake) is .Some(w) { std.sys.Waker.release(move w) }
 }
 
 priv fn load_asset(root: str, file: str) -> str needs { std.sys.Fs } fails { BridgeError } {
@@ -520,7 +668,7 @@ priv fn asset_root(exe: str) -> str needs { std.sys.Fs } fails { BridgeError } {
     fail BridgeError { message: "could not find Lyra assets: expected ui/ and inject/ beside the executable, in Contents/Resources, /usr/share/lyra, or the Blood package folder" }
 }
 
-priv fn start() -> u8 needs { Host, HostWake, std.sys.Threads, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+priv fn start() -> u8 needs { Host, HostWake, DiscordPipe, std.sys.Threads, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Process, std.sys.Random, std.os.Libc, std.tasks.Tasks, http.Client } {
     let dir = config_dir() catch { ConfigError { message } => { std.sys.Stdio.eprintln("Lyra: $message"); return 1 } }
     let argv = std.os.args()
     let lines = std.text.join(argv, "\n")
@@ -546,5 +694,5 @@ priv fn start() -> u8 needs { Host, HostWake, std.sys.Threads, std.sys.Fs, std.s
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, Host, HostWake, std.sys.Threads.Live } { start() }
+    provide { std.sys.Host, Host, HostWake, DiscordPipe, std.os.Libc, std.sys.Threads.Live, std.tasks.PoolTasks, IntegrationHttps } { start() }
 }
