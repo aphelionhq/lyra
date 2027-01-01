@@ -1,0 +1,32 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Lyra",
+  "version": "0.1.0",
+  "identifier": "dev.aphelion.lyra",
+  "build": { "frontendDist": "ui" },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [],
+    "security": { "csp": "default-src 'self'; img-src 'self' https: data:; style-src 'self'; script-src 'self'; connect-src ipc: http://ipc.localhost" }
+  },
+  "plugins": { "deep-link": { "desktop": { "schemes": ["lyra", "ytmd"] } } },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "category": "Music",
+    "publisher": "Aphelion HQ",
+    "homepage": "https://github.com/aphelionhq/lyra",
+    "license": "GPL-3.0-only",
+    "licenseFile": "LICENSE",
+    "shortDescription": "YouTube Music desktop player",
+    "longDescription": "A light YouTube Music desktop player in Rust: ad blocking, miniplayer, media keys, Discord, Last.fm and the ytmdesktop companion API.",
+    "macOS": { "minimumSystemVersion": "12.0" },
+    "windows": { "nsis": { "installMode": "currentUser" } },
+    "linux": {
+      "deb": { "depends": ["gstreamer1.0-plugins-good", "gstreamer1.0-plugins-bad", "gstreamer1.0-libav"] },
+      "rpm": { "depends": ["gstreamer1-plugins-good", "gstreamer1-plugins-bad-free"] },
+      "appimage": { "bundleMediaFramework": true }
+    },
+    "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.icns", "icons/icon.ico"]
+  }
+}

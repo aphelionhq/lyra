@@ -1,0 +1,11 @@
+{
+  "identifier": "app-windows",
+  "description": "Lyra's own bundled pages.",
+  "windows": ["settings", "miniplayer", "authorize-*"],
+  "permissions": [
+    "core:event:default", "core:window:default", "core:window:allow-close", "core:window:allow-start-dragging", "core:window:allow-minimize",
+    "allow-open-window", "allow-config-get", "allow-config-set", "allow-memory-get", "allow-memory-set", "allow-player-get", "allow-player-command",
+    "allow-companion-pending", "allow-companion-decide", "allow-companion-tokens", "allow-companion-revoke", "allow-lastfm-authenticate",
+    "allow-lastfm-sign-out", "allow-pick-css", "allow-check-update", "allow-app-info", "allow-restart"
+  ]
+}
