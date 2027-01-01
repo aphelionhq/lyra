@@ -14,27 +14,74 @@ pub(super) async fn run(ctx: &Context, port: u16) {
 
 async fn advertise(port: u16) {
     #[cfg(target_os = "macos")]
-    loop {
-        use std::process::Stdio;
-        let child = tokio::process::Command::new("/usr/bin/dns-sd")
-            .args(["-R", "", "_ytmdesktop._tcp", "local", &port.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn();
-        match child {
-            Ok(mut child) => match child.wait().await {
-                Ok(status) => log::warn!("companion Bonjour registration stopped: {status}"),
-                Err(error) => log::warn!("companion Bonjour registration: {error}"),
-            },
-            Err(error) => log::warn!("companion Bonjour registration: {error}"),
-        }
-        tokio::time::sleep(Duration::from_secs(5)).await;
+    match bonjour::Registration::new(port) {
+        Ok(_registration) => std::future::pending().await,
+        Err(code) => log::warn!("companion Bonjour registration: error {code}"),
     }
     #[cfg(not(target_os = "macos"))]
-    {
-        let _ = port;
+    let _ = port;
+}
+
+/// Registers in this process. A `dns-sd` helper would outlive Lyra, macOS drops this entry when Lyra ends.
+#[cfg(target_os = "macos")]
+mod bonjour {
+    use std::{
+        ffi::{c_char, c_void},
+        ptr::{null, null_mut},
+    };
+
+    unsafe extern "C" {
+        fn DNSServiceRegister(
+            service: *mut *mut c_void,
+            flags: u32,
+            interface: u32,
+            name: *const c_char,
+            kind: *const c_char,
+            domain: *const c_char,
+            host: *const c_char,
+            port: u16,
+            txt_length: u16,
+            txt: *const c_void,
+            callback: *const c_void,
+            context: *mut c_void,
+        ) -> i32;
+        fn DNSServiceRefDeallocate(service: *mut c_void);
+    }
+
+    pub(super) struct Registration(*mut c_void);
+
+    // SAFETY: the handle has one owner and is only used again to free it.
+    unsafe impl Send for Registration {}
+
+    impl Registration {
+        pub(super) fn new(port: u16) -> Result<Self, i32> {
+            let mut service = null_mut();
+            // SAFETY: the strings are static, and the API takes null for the name, host, TXT record and callback.
+            let code = unsafe {
+                DNSServiceRegister(
+                    &mut service,
+                    0,
+                    0,
+                    null(),
+                    c"_ytmdesktop._tcp".as_ptr(),
+                    c"local".as_ptr(),
+                    null(),
+                    port.to_be(),
+                    0,
+                    null(),
+                    null(),
+                    null_mut(),
+                )
+            };
+            if code == 0 { Ok(Self(service)) } else { Err(code) }
+        }
+    }
+
+    impl Drop for Registration {
+        fn drop(&mut self) {
+            // SAFETY: `new` returned this handle and it is freed once.
+            unsafe { DNSServiceRefDeallocate(self.0) }
+        }
     }
 }
 
@@ -193,4 +240,18 @@ async fn write_state(writer: &mut (impl AsyncWrite + Unpin), state: serde_json::
     packet.extend(b"state-update");
     packet.extend(bytes.as_bytes());
     matches!(tokio::time::timeout(Duration::from_secs(5), writer.write_all(&packet)).await, Ok(Ok(())))
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    #[tokio::test]
+    async fn bonjour_starts_no_helper_process() {
+        let task = tokio::spawn(super::advertise(9));
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(!task.is_finished(), "the registration ended");
+        let helpers =
+            std::process::Command::new("/usr/bin/pgrep").args(["-P", &std::process::id().to_string(), "dns-sd"]).output().unwrap();
+        task.abort();
+        assert!(helpers.stdout.is_empty(), "a helper process can outlive Lyra");
+    }
 }

@@ -6,7 +6,7 @@
 
 <p>
   <strong>A light YouTube Music desktop player, written in Rust.</strong><br>
-  Ad blocking, miniplayer, media keys, Discord, Last.fm and a companion API for macOS, Windows and Linux, in the WebView your system already has.
+  Built-in ad block for free accounts, miniplayer, media keys, Discord, Last.fm and a companion API for macOS, Windows and Linux, in the WebView your system already has.
 </p>
 
 [![Last Commit](https://img.shields.io/github/last-commit/aphelionhq/lyra/develop?style=flat-square&logo=github)](https://github.com/aphelionhq/lyra/commits/develop)
@@ -119,7 +119,7 @@ Settings and environment variables: [Project structure](docs/architectures/02.ST
 
 ## Ad blocking
 
-On by default, and you can switch it off in Settings, Playback. It changes nothing for YouTube Premium members. Blocking ads is against the YouTube terms of service, and [Premium](https://music.youtube.com/music_premium) is the way to listen without ads that pays the artists.
+Built-in ad block for free accounts.
 
 ## Companion API
 
