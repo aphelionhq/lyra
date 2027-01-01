@@ -19,10 +19,10 @@ A port of [ytmdesktop](https://github.com/ytmdesktop/ytmdesktop) in [Blood](http
 
 - Blood changes without backward compatibility. `package.blood` pins the compiler. Read `~/.blood/toolchains/v<version>/share/skill/SKILL.md` before writing code, and `blood guide upgrading` before raising the pin.
 - Call the host (`native/host.h`) on the main thread only. Workers use a channel and `HostWake.wake()`.
-
-- `on_navigation` also runs for iframes and cannot tell them apart. The main frame is checked in `on_page_load`.
+- `frames` covers iframes too. Narrow the page itself with `main_frames`, never with `frames` alone.
+- Blood cannot embed files. `ui/` and `inject/` ship beside the program and are found from the host query `exe`, never from the working directory: a script from a foreign folder would run in the signed-in page.
+- Links such as `lyra://play/<id>` arrive as the host event `link`, also at a cold start. Do not parse the process arguments for them.
 - WKWebView needs the Safari user agent, otherwise YouTube Music refuses the browser.
-- The `keyring` crate falls back to a mock store when its platform features are off.
 
 ## Commands
 
@@ -31,6 +31,7 @@ blood run
 blood check
 blood lint
 blood test
+scripts/host_mac_smoke/run.sh              # drive the macOS host, needs a desktop session and ffmpeg
 LYRA_TOKEN=... scripts/live-check.py       # drive the running app
 scripts/soak.py 40                         # CPU and memory over 40 minutes
 ```
