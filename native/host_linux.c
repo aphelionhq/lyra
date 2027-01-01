@@ -628,6 +628,16 @@ int32_t lyra_host_call(const uint8_t *op, size_t on, const uint8_t *target, size
         else if (OP("hide")) gtk_widget_hide(w->window);
         else if (OP("focus")) gtk_window_present(win);
         else if (OP("minimize")) gtk_window_iconify(win);
+        else if (OP("drag")) {
+            GdkWindow *surface = gtk_widget_get_window(w->window);
+            if (!surface) return LYRA_FAILED;
+            GdkDevice *pointer = gdk_seat_get_pointer(gdk_display_get_default_seat(gdk_window_get_display(surface)));
+            int x, y;
+            GdkModifierType pressed;
+            gdk_window_get_device_position(surface, pointer, NULL, NULL, &pressed);
+            gdk_device_get_position(pointer, NULL, &x, &y);
+            if (pressed & GDK_BUTTON1_MASK) gtk_window_begin_move_drag(win, 1, x, y, GDK_CURRENT_TIME);
+        }
         else if (OP("unminimize")) gtk_window_deiconify(win);
         else if (OP("close")) g_hash_table_remove(windows, id);
         else if (OP("reload")) webkit_web_view_reload(w->view);

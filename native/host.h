@@ -74,6 +74,7 @@ uint64_t lyra_host_query(const uint8_t *name, size_t name_len, const uint8_t *ta
  *                  visible=0|1 minimized=0|1 decorations=0|1 on_top=0|1 resizable=0|1 devtools=0|1
  *                  user_agent= (optional)
  * show hide focus minimize unminimize close reload back forward   label
+ * drag      label  moves the window with the pointer while the left button is down
  * title     label  text
  * zoom      label  factor, such as 1.25
  * bounds    label  x y width height, separated by spaces. "center width height" centres.

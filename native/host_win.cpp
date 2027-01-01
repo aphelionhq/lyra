@@ -708,6 +708,14 @@ int32_t lyra_host_call(const uint8_t *op, size_t on, const uint8_t *target, size
         else if (name == "hide") ShowWindow(w.hwnd, SW_HIDE);
         else if (name == "focus") { ShowWindow(w.hwnd, IsIconic(w.hwnd) ? SW_RESTORE : SW_SHOW); SetForegroundWindow(w.hwnd); }
         else if (name == "minimize") ShowWindow(w.hwnd, SW_MINIMIZE);
+        else if (name == "drag") {
+            POINT at;
+            int button = GetSystemMetrics(SM_SWAPBUTTON) ? VK_RBUTTON : VK_LBUTTON;
+            if (GetAsyncKeyState(button) < 0 && GetCursorPos(&at)) {
+                ReleaseCapture();
+                PostMessageW(w.hwnd, WM_NCLBUTTONDOWN, HTCAPTION, MAKELPARAM(at.x, at.y));
+            }
+        }
         else if (name == "unminimize") ShowWindow(w.hwnd, SW_RESTORE);
         else if (name == "close") windows.erase(it);
         else if (name == "title") SetWindowTextW(w.hwnd, wide(value).c_str());

@@ -178,6 +178,7 @@ for (const [slider, action] of [[seek, 'seekTo'], [volume, 'setVolume']]) {
     command(action, Number(slider.value));
   });
 }
+get('drag').addEventListener('mousedown', event => { if (event.button === 0) act(() => invoke('drag_window')); });
 get('close').addEventListener('click', () => act(() => invoke('close_window')));
 act(async () => {
   let received = false;

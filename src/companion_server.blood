@@ -1,0 +1,497 @@
+namespace lyra
+
+priv const COMPANION_CONNECTIONS: u64 = 64
+priv const SECOND: u64 = 1_000_000_000
+priv const LISTENER_TAG: std.sys.Token = std.sys.Token { raw: 0 }
+
+priv enum Waiting {
+    None,
+    Command { id: u64, token_id: str },
+    Playlists { id: u64, token_id: str },
+    Approval { id: u64, window: str, entry: PairingCode },
+    Store { id: u64, window: str, entry: PairingCode, token: str },
+}
+
+priv linear struct CompanionConn {
+    fd: std.os.Fd
+    tag: std.sys.Token
+    peer: str
+    until: u64
+    rx: std.bytes.Bytes
+    tx: std.bytes.Bytes
+    sent: u64 = 0
+    scan: u64 = 0
+    body: std.bytes.Bytes
+    decoder: http.ChunkedDecoder
+    consumed: u64 = 0
+    wait: Waiting = .None
+    rate: Option<Rate> = .None
+    cors: bool = false
+    head_only: bool = false
+    closing: bool = false
+    ipc: Option<IpcClient> = .None
+    ws: Option<Realtime> = .None
+}
+
+priv struct ServerData {
+    rate: Vec<RateEntry> = []
+    codes: Vec<PairingCode> = []
+    next_id: u64 = 2
+    active: u64 = 0
+    storing: bool = false
+    cleared: u64 = 0
+}
+
+priv fn ServerData.id(mut server: ServerData) -> u64 {
+    let id = server.next_id
+    server.next_id += 1
+    id
+}
+
+priv fn companion_respond(mut conn: CompanionConn, move response: http.Response) {
+    let out = if conn.rate is .Some(rate) { rate_apply(rate, move response) } else { move response }
+    let with_cors = if conn.cors { out.with_header("access-control-allow-origin", "*") } else { move out }
+    http.write_response(mut conn.tx, move with_cors, b"", true, if conn.head_only { http.BodyMode.HeadOnly } else { http.BodyMode.Full })
+    conn.closing = true
+}
+
+priv fn CompanionConn.finish_approval(mut conn: CompanionConn, mut server: ServerData, c: Companion) needs { HostWake } {
+    let window = match conn.wait {
+        .Approval { window, .. } => window.clone(),
+        .Store { window, .. } => {
+            server.storing = false
+            window.clone()
+        },
+        _ => return,
+    }
+    server.active -= 1
+    let _ = companion_send(c, .CloseApproval { window: move window })
+    conn.wait = .None
+}
+
+priv fn CompanionConn.close(move conn: CompanionConn, mut server: ServerData, c: Companion, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, HostWake } {
+    let current = move conn
+    current.finish_approval(mut server, c)
+    let CompanionConn { fd, .. } = move current
+    let _ = std.sys.Poll.deregister(mut poll, fd.borrow().raw_fd()) ?? ()
+    let _ = std.sys.Net.close(move fd) ?? ()
+}
+
+priv fn token_present(snapshot: CompanionSnapshot, id: str) -> bool {
+    for token in snapshot.tokens { if token.id == id { return true } }
+    false
+}
+
+priv fn CompanionConn.answer_wait(mut conn: CompanionConn, mut server: ServerData, c: Companion, snapshot: CompanionSnapshot, replies: Vec<(u64, CompanionReply)>, now: u64) needs { HostWake, std.sys.Random } {
+    let id = match conn.wait {
+        .Command { id, token_id } | .Playlists { id, token_id } => {
+            if !token_present(snapshot, token_id) {
+                conn.wait = .None
+                companion_respond(mut conn, api_json(401, "{\"error\":\"UNAUTHORIZED\"}"))
+                return
+            }
+            id
+        },
+        .Approval { id, entry, .. } => {
+            if now >= entry.window || snapshot.pairing_until != entry.window {
+                conn.finish_approval(mut server, c)
+                companion_respond(mut conn, authorization_denied())
+                return
+            }
+            id
+        },
+        .Store { id, .. } => id,
+        .None => return,
+    }
+    for pair in replies {
+        let (key, reply) = pair
+        if key != id { continue }
+        match conn.wait {
+            .Command { .. } => {
+                conn.wait = .None
+                companion_respond(mut conn, if reply is .Accepted { http.Response.no_content() } else { unavailable() })
+            },
+            .Playlists { .. } => {
+                conn.wait = .None
+                companion_respond(mut conn, if reply is .Playlists { items } { api_json(200, std.json.encode(items)) } else { playlists_timeout() })
+            },
+            .Approval { window, entry, .. } => {
+                if !(reply is .Accepted) || server.storing {
+                    conn.finish_approval(mut server, c)
+                    companion_respond(mut conn, authorization_denied())
+                    return
+                }
+                let next = server.id()
+                let granted = issue_token(c, next, entry)
+                if granted is .Some(token) {
+                    conn.wait = .Store { id: next, window: window.clone(), entry: entry.clone(), token: token.clone() }
+                    conn.until = now + 10 * SECOND
+                    server.storing = true
+                } else {
+                    conn.finish_approval(mut server, c)
+                    companion_respond(mut conn, internal_error())
+                }
+            },
+            .Store { token, .. } => {
+                let response = if reply is .Accepted { api_json(200, "{\"token\":\"$token\"}") } else { authorization_denied() }
+                conn.finish_approval(mut server, c)
+                companion_respond(mut conn, move response)
+            },
+            .None => (),
+        }
+        return
+    }
+    if now < conn.until { return }
+    let response = match conn.wait {
+        .Command { .. } => unavailable(),
+        .Playlists { .. } => playlists_timeout(),
+        _ => authorization_denied(),
+    }
+    conn.finish_approval(mut server, c)
+    conn.wait = .None
+    companion_respond(mut conn, move response)
+}
+
+priv fn issue_token(c: Companion, id: u64, entry: PairingCode) -> Option<str> needs { HostWake, std.sys.Random } {
+    let bytes = std.sys.Random.bytes(256) ?? return .None
+    let token = std.enc.hex_str(bytes)
+    let uuid = std.Uuid.v4() ?? return .None
+    let stored = CompanionToken { id: uuid.text(), app_id: entry.app_id.clone(), app_name: entry.app_name.clone(), app_version: entry.app_version.clone(), hash: companion_hash(token) }
+    if !companion_send(c, .StoreToken { id, deadline: entry.window, token: move stored }) { return .None }
+    .Some(move token)
+}
+
+priv fn playlists_timeout() -> http.Response { api_error(504, "YOUTUBE_MUSIC_TIME_OUT", "Response from YouTube Music took too long") }
+
+priv fn CompanionConn.dispatch(mut conn: CompanionConn, mut server: ServerData, c: Companion, snapshot: CompanionSnapshot, req: http.WireRequest, rx: [u8], now: u64) needs { HostWake, std.sys.Random } {
+    if api_cors(req, rx, snapshot.cors) is .Some(preflight) {
+        companion_respond(mut conn, preflight.clone())
+        return
+    }
+    let path = http.path(rx, req.head)
+    let is_get = req.head.method == http.Method.Get || req.head.method == http.Method.Head
+    let is_post = req.head.method == http.Method.Post
+    if req.head.method == http.Method.Get && (path == "/socket.io/" || path == "/socket.io") {
+        companion_upgrade(mut conn, req, rx, now)
+        return
+    }
+    if is_get && path == "/metadata" {
+        companion_respond(mut conn, api_json(200, "{\"apiVersions\":[\"v1\"]}"))
+        return
+    }
+    if is_post && (path == CODE_ROUTE || path == TOKEN_ROUTE) {
+        let rate = companion_limit(mut server.rate, path, conn.peer, now, 5, 60)
+        conn.rate = .Some(rate)
+        if rate.exceeded { companion_respond(mut conn, http.Response.no_content()) }
+        else {
+            match api_body(req, rx) {
+                .Err(response) => companion_respond(mut conn, response.clone()),
+                .Ok(value) => if path == CODE_ROUTE { companion_respond(mut conn, issue_code(mut server.codes, value, now, snapshot.pairing_until)) }
+                else { conn.approve(mut server, c, snapshot.pairing_until, value, now) },
+            }
+        }
+        return
+    }
+    if !(is_get && (path == STATE_ROUTE || path == PLAYLISTS_ROUTE)) && !(is_post && path == COMMAND_ROUTE) {
+        companion_respond(mut conn, api_not_found(req, rx, path))
+        return
+    }
+    let command: Option<ValidCommand> = .None
+    if path == COMMAND_ROUTE {
+        match api_body(req, rx) {
+            .Err(response) => { companion_respond(mut conn, response.clone()); return },
+            .Ok(value) => match validate_command(value) {
+                .Err(response) => { companion_respond(mut conn, response.clone()); return },
+                .Ok(valid) => command = .Some(valid.clone()),
+            },
+        }
+    }
+    let token_id = companion_auth(snapshot.tokens, http.header_str_opt(req, rx, "authorization") ?? "") ?? {
+        companion_respond(mut conn, api_json(401, "{\"error\":\"UNAUTHORIZED\"}"))
+        return
+    }
+    let max = if path == COMMAND_ROUTE { 2 } else { 1 }
+    let sec = if path == COMMAND_ROUTE { 1 } else if path == STATE_ROUTE { 5 } else { 30 }
+    let rate = companion_limit(mut server.rate, path, token_id, now, max, sec)
+    conn.rate = .Some(rate)
+    if rate.exceeded { companion_respond(mut conn, http.Response.no_content()); return }
+    if path == STATE_ROUTE { companion_respond(mut conn, api_json(200, companion_state(snapshot.player))); return }
+    let id = server.id()
+    if command is .Some(args) {
+        match live_command(args, snapshot.player) {
+            .Err(response) => companion_respond(mut conn, response.clone()),
+            .Ok(valid) => {
+                if !companion_send(c, .Command { id, command: valid.name.clone(), data: valid.data.clone() }) { companion_respond(mut conn, unavailable()); return }
+                conn.wait = .Command { id, token_id: move token_id }
+                conn.until = now + 10 * SECOND
+            },
+        }
+    } else {
+        if !companion_send(c, .Playlists { id }) { companion_respond(mut conn, unavailable()); return }
+        conn.wait = .Playlists { id, token_id: move token_id }
+        conn.until = now + 10 * SECOND
+    }
+}
+
+priv fn CompanionConn.approve(mut conn: CompanionConn, mut server: ServerData, c: Companion, deadline: u64, value: std.json.Value, now: u64) needs { HostWake, std.sys.Random } {
+    match take_code(mut server.codes, value, now, deadline, server.active) {
+        .Err(response) => companion_respond(mut conn, response.clone()),
+        .Ok(entry) => {
+            let uuid = std.Uuid.v4() ?? { companion_respond(mut conn, internal_error()); return }
+            let window = uuid.text()
+            let id = server.id()
+            if !companion_send(c, .OpenApproval { id, window: window.clone(), app_name: entry.app_name.clone(), code: entry.code.clone() }) {
+                companion_respond(mut conn, internal_error())
+                return
+            }
+            server.active += 1
+            conn.wait = .Approval { id, window: move window, entry: entry.clone() }
+            conn.until = now + 30 * SECOND
+        },
+    }
+}
+
+priv fn CompanionConn.parse_http(mut conn: CompanionConn, mut server: ServerData, c: Companion, snapshot: CompanionSnapshot, now: u64) needs { HostWake, std.sys.Random } {
+    conn.cors = snapshot.cors
+    let head_and_end = match http.next_head(conn.rx.view_of(), mut conn.scan, http.ConnLimits { max_body: MAX_COMPANION_BODY }) {
+        .More => return,
+        .Refused { status, .. } => {
+            companion_respond(mut conn, if status == 413 { body_too_large() } else { http.Response.status(status) })
+            return
+        },
+        .Whole { head, end } => (head, end),
+    }
+    let (head, end) = head_and_end
+    conn.head_only = head.method == http.Method.Head
+    if head.content_length > MAX_COMPANION_BODY { companion_respond(mut conn, body_too_large()); return }
+    if head.chunked {
+        if conn.rx.len() > 2 * MAX_COMPANION_BODY + 65536 { companion_respond(mut conn, body_too_large()); return }
+        let wire = conn.rx.view_of()
+        let consumed = conn.decoder.feed_bounded(wire[end + conn.consumed..wire.len()], mut conn.body, MAX_COMPANION_BODY) catch {
+            http.BadReply { .. } => { companion_respond(mut conn, body_invalid_json()); return },
+            http.BodyTooLarge { .. } => { companion_respond(mut conn, body_too_large()); return },
+        }
+        conn.consumed += consumed
+        if !conn.decoder.is_done() { return }
+        let packet = std.bytes.Bytes.new()
+        packet.push_bytes(wire[0..end])
+        packet.push_bytes(conn.body.view_of())
+        conn.dispatch(mut server, c, snapshot, http.WireRequest { head, body: std.bytes.Span { off: end.to_u32(), len: conn.body.len().to_u32() } }, packet.view_of(), now)
+        conn.rx.clear()
+    } else {
+        let total = end + head.content_length
+        if conn.rx.len() < total { return }
+        let request = conn.rx.clone()
+        conn.dispatch(mut server, c, snapshot, http.WireRequest { head, body: std.bytes.Span { off: end.to_u32(), len: head.content_length.to_u32() } }, request.view_of(), now)
+        conn.rx.consume(total)
+        if conn.ws.is_some() && !conn.rx.is_empty() { companion_ws_read(mut conn, snapshot, now) }
+    }
+}
+
+priv fn CompanionConn.step(mut conn: CompanionConn, mut server: ServerData, c: Companion, mut poll: std.sys.Poller, events: Vec<std.sys.PollEvent>, snapshot: CompanionSnapshot, replies: Vec<(u64, CompanionReply)>, playlist_events: Vec<CompanionEvent>, now: u64) -> bool needs { HostWake, std.sys.Random, std.sys.Net, std.sys.Poll } {
+    for event in events {
+        if event.token != conn.tag { continue }
+        if event.error { return false }
+        if (event.readable || event.hangup) && !conn.closing {
+            let n = std.sys.Net.recv_upto(conn.fd, mut conn.rx, 16384) catch {
+                std.sys.IoError { kind, .. } => if kind is .WouldBlock { 0xffff_ffff } else { return false },
+            }
+            if n == 0 { return false }
+            if n != 0xffff_ffff {
+                if conn.ipc.is_some() { () }
+                else if conn.ws.is_some() { companion_ws_read(mut conn, snapshot, now) }
+                else if conn.wait is .None { conn.parse_http(mut server, c, snapshot, now) }
+                else { conn.rx.clear() }
+            }
+        }
+    }
+    if conn.ipc.is_some() {
+        if !ipc_read(mut conn, snapshot.player, now) { return false }
+    } else if conn.ws.is_some() && !conn.closing { companion_ws_tick(mut conn, snapshot, playlist_events, now) }
+    else if !conn.closing {
+        if conn.wait is .None { if now >= conn.until { return false } }
+        else { conn.answer_wait(mut server, c, snapshot, replies, now) }
+    }
+    if conn.sent < conn.tx.len() {
+        let n = std.sys.Net.send_from(conn.fd, conn.tx, conn.sent) catch {
+            std.sys.IoError { kind, .. } => if kind is .WouldBlock { 0 } else { return false },
+        }
+        conn.sent += n
+        if conn.sent < conn.tx.len() {
+            if now >= conn.until && conn.ws.is_none() && conn.ipc.is_none() { return false }
+            if !(try std.sys.Poll.modify_fd(mut poll, conn.fd.borrow(), conn.tag, std.sys.Interest.of(.Readable).with(.Writable))).is_ok() { return false }
+            return true
+        }
+        conn.tx.clear()
+        conn.sent = 0
+        if !(try std.sys.Poll.modify_fd(mut poll, conn.fd.borrow(), conn.tag, std.sys.Interest.of(.Readable))).is_ok() { return false }
+    }
+    !conn.closing
+}
+
+priv fn CompanionConn.deadline(conn: CompanionConn) -> u64 {
+    if conn.ipc is .Some(ipc) { return ipc.heartbeat }
+    if conn.ws is .Some(ws) {
+        if ws.token.is_empty() { return std.num.min(ws.heartbeat, ws.auth_until) }
+        return ws.heartbeat
+    }
+    conn.until
+}
+
+priv fn companion_peer(fd: std.os.Fd) -> str needs { std.os.Libc } {
+    "${std.os.peer_addr(fd) ?? 0}"
+}
+
+
+priv fn companion_bind(mut poll: std.sys.Poller, address: u32, port: u16) -> std.os.Fd needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let fd = http.listen_on(address, port)?
+    let result = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        std.sys.Poll.register_fd(mut poll, fd.borrow(), LISTENER_TAG, std.sys.Interest.of(.Readable))?
+    }
+    if move result is .Err(err) {
+        let _ = std.sys.Net.close(move fd) ?? ()
+        fail move err
+    }
+    move fd
+}
+
+priv fn ipc_close(mut ipc: Option<std.os.Fd>, mut poll: std.sys.Poller, path: str, identity: Option<(u64, u64)>) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
+    if move std.mem.replace(mut ipc, .None) is .Some(fd) {
+        let _ = std.sys.Poll.deregister(mut poll, fd.borrow().raw_fd()) ?? ()
+        let _ = std.sys.Net.close(move fd) ?? ()
+        ipc_unlink(path, identity)
+    }
+}
+
+priv fn companion_accept(fd: std.os.Fd, ipc: bool, mut clients: Vec<CompanionConn>, mut server: ServerData, mut poll: std.sys.Poller, now: u64) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
+    for _ in 0..COMPANION_CONNECTIONS {
+        let client = std.sys.Net.accept_nonblocking(fd) ?? break
+        if clients.len_linear() >= COMPANION_CONNECTIONS {
+            let _ = std.sys.Net.close(move client) ?? ()
+            break
+        }
+        let tag = std.sys.Token { raw: server.id() }
+        if !(try std.sys.Poll.register_fd(mut poll, client.borrow(), tag, std.sys.Interest.of(.Readable))).is_ok() {
+            let _ = std.sys.Net.close(move client) ?? ()
+            break
+        }
+        let peer = if ipc { "" } else { companion_peer(client) }
+        let local: Option<IpcClient> = if ipc { .Some(IpcClient { heartbeat: now + 30 * SECOND }) } else { .None }
+        clients.push_linear(CompanionConn { fd: move client, tag, peer: move peer, until: now + 30 * SECOND, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), body: std.bytes.Bytes.new(), decoder: http.ChunkedDecoder.new(), ipc: move local })
+    }
+}
+
+priv fn Companion.run_loop(c: Companion, mut poll: std.sys.Poller, address: u32, port: u16, path: str) needs { HostWake, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.os.Libc, CompanionBonjour } {
+    let listener: Option<std.os.Fd> = .None
+    let ipc: Option<std.os.Fd> = .None
+    let identity: Option<(u64, u64)> = .None
+    let bonjour: u64 = 0
+    let connections = Vec.new_linear<CompanionConn>()
+    let server = ServerData {}
+    let events: Vec<std.sys.PollEvent> = []
+    let retry_at: u64 = 0
+    let last_error: Option<str> = .None
+    while !std.tasks.scope_cancelled() {
+        let (snapshot, replies, playlist_events, stop) = std.sync.Shared.with_mutex(c.input) { mut input =>
+            (input.snapshot.clone(), std.mem.replace(mut input.replies, []), std.mem.replace(mut input.events, []), input.stop)
+        }
+        if stop { break }
+        let now = std.sys.Clock.now()
+        let next = std.u64.MAX
+        if snapshot.pairing_until != 0 {
+            if !snapshot.enabled || now >= snapshot.pairing_until {
+                if server.cleared != snapshot.pairing_until && companion_send(c, .ClearPairing { deadline: snapshot.pairing_until }) { server.cleared = snapshot.pairing_until }
+            } else { next = snapshot.pairing_until }
+        }
+        if !snapshot.enabled {
+            ipc_close(mut ipc, mut poll, path, identity)
+            identity = .None
+            bonjour_stop(bonjour)
+            bonjour = 0
+            if move std.mem.replace(mut listener, .None) is .Some(fd) {
+                let _ = std.sys.Poll.deregister(mut poll, fd.borrow().raw_fd()) ?? ()
+                let _ = std.sys.Net.close(move fd) ?? ()
+            }
+            while !connections.is_empty_linear() {
+                let conn = connections.pop_linear() ?? break
+                CompanionConn.close(move conn, mut server, c, mut poll)
+            }
+            server.rate.clear()
+            server.codes.clear()
+            retry_at = 0
+            if last_error.is_some() && companion_send(c, .Error { message: .None }) { last_error = .None }
+        } else if listener.is_none() && now >= retry_at {
+            let bound = try companion_bind(mut poll, address, port)
+            match move bound {
+            .Ok(fd) => {
+                let old = std.mem.replace(mut listener, .Some(move fd))
+                if move old is .Some(previous) { let _ = std.sys.Net.close(move previous) ?? () }
+                if !path.is_empty() {
+                    let local = try ipc_bind(mut poll, path)
+                    if move local is .Ok(fd) {
+                        let old_ipc = std.mem.replace(mut ipc, .Some(move fd))
+                        if move old_ipc is .Some(previous) { let _ = std.sys.Net.close(move previous) ?? () }
+                        identity = ipc_identity(path)
+                    }
+                }
+                if address == http.ANY_ADDR && port == COMPANION_PORT { bonjour = bonjour_start(port) }
+                if last_error.is_some() && companion_send(c, .Error { message: .None }) { last_error = .None }
+            },
+            .Err(err) => {
+                let code = if err.kind is .Other { code } { code } else { 0 }
+                let message = if code == 48 || code == 98 || code == 10048 {
+                    "Companion server port $port is already in use. Close the other listener to enable it."
+                } else { "Could not start the companion server on port $port: ${std.text.show(err)}" }
+                if last_error != .Some(message.clone()) && companion_send(c, .Error { message: .Some(message.clone()) }) { last_error = .Some(move message) }
+                retry_at = now + SECOND
+            },
+            }
+        }
+        if snapshot.enabled {
+            if ipc is .Some(local) {
+                for event in events {
+                    if event.token == IPC_TAG { companion_accept(local, true, mut connections, mut server, mut poll, now); break }
+                }
+            }
+            if listener is .Some(fd) {
+                for event in events {
+                    if event.token != LISTENER_TAG { continue }
+                    companion_accept(fd, false, mut connections, mut server, mut poll, now)
+                    break
+                }
+            } else { next = std.num.min(next, retry_at) }
+        }
+        let live = Vec.new_linear<CompanionConn>()
+        while !connections.is_empty_linear() {
+            let conn = connections.pop_linear() ?? break
+            if conn.step(mut server, c, mut poll, events, snapshot, replies, playlist_events, now) {
+                next = std.num.min(next, conn.deadline())
+                live.push_linear(move conn)
+            } else { CompanionConn.close(move conn, mut server, c, mut poll) }
+        }
+        Vec.drain_with(move connections) { move item => CompanionConn.close(move item, mut server, c, mut poll) }
+        connections = move live
+        let timeout: Option<u64> = if next == std.u64.MAX { .None } else { .Some(std.u64.saturating_sub(next, std.sys.Clock.now())) }
+        let _ = std.sys.Poll.wait(mut poll, mut events, timeout) ?? break
+    }
+    Vec.drain_with(move connections) { move item => CompanionConn.close(move item, mut server, c, mut poll) }
+    if move ipc is .Some(fd) {
+        let _ = std.sys.Net.close(move fd) ?? ()
+        ipc_unlink(path, identity)
+    }
+    bonjour_stop(bonjour)
+    if move listener is .Some(fd) { let _ = std.sys.Net.close(move fd) ?? () }
+}
+
+/// Run inside a scoped worker. Port 0 is useful for tests; production uses COMPANION_PORT.
+pub fn Companion.run(c: Companion, address: u32 = http.ANY_ADDR, port: u16 = COMPANION_PORT, local_path: str = "") needs { HostWake, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.os.Libc, CompanionBonjour } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer { let _ = std.sys.Poll.close(mut poll) ?? () }
+    let wake = poll.waker(std.sys.WAKE_TOKEN)?
+    let previous = std.sync.Shared.with_mutex(c.input) { mut input => std.mem.replace(mut input.wake, .Some(move wake)) }
+    if move previous is .Some(value) { std.sys.Waker.release(move value) }
+    Companion.run_loop(c, mut poll, address, port, local_path)
+    let old = std.sync.Shared.with_mutex(c.input) { mut input => std.mem.replace(mut input.wake, .None) }
+    if move old is .Some(value) { std.sys.Waker.release(move value) }
+}

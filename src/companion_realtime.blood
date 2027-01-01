@@ -1,0 +1,164 @@
+namespace lyra
+
+priv const REALTIME: str = "/api/v1/realtime"
+priv const WS_LIMIT: u64 = 16_384
+
+priv struct Realtime {
+    token: str = ""
+    player: Option<PlayerState> = .None
+    heartbeat: u64
+    awaiting_pong: bool = false
+    auth_until: u64
+    fragment: std.bytes.Bytes
+}
+
+priv fn companion_upgrade(mut conn: CompanionConn, req: http.WireRequest, rx: [u8], now: u64) needs { std.sys.Random } {
+    let transport = ""
+    let version = ""
+    let sid = false
+    for part in http.query_text(rx, req.head).split("&") {
+        if part.starts_with("transport=") { transport = part[10..part.len()].clone() }
+        if part.starts_with("EIO=") { version = part[4..part.len()].clone() }
+        if part.starts_with("sid=") { sid = true }
+    }
+    if transport != "websocket" || version != "4" || sid {
+        let code: u64 = if transport != "websocket" { 0 } else if version != "4" { 5 } else { 1 }
+        let message = if code == 0 { "Transport unknown" } else if code == 5 { "Unsupported protocol version" } else { "Session ID unknown" }
+        companion_respond(mut conn, api_json(400, "{\"code\":$code,\"message\":\"$message\"}"))
+        return
+    }
+    let key = http.header_str_opt(req, rx, "sec-websocket-key") ?? ""
+    let protocol = req.head.upgrade_protocol(rx) ?? ""
+    let ws_version = http.header_str_opt(req, rx, "sec-websocket-version") ?? ""
+    if !req.head.is_upgrade() || !protocol.eq_ignore_ascii_case("websocket") || ws_version != "13" || req.body.len != 0 {
+        companion_respond(mut conn, http.Response.status(400))
+        return
+    }
+    let uid = std.Uuid.v4() ?? { companion_respond(mut conn, internal_error()); return }
+    let headers = if conn.cors { "Access-Control-Allow-Origin: *\r\n" } else { "" }
+    if !http.write_websocket_upgrade(mut conn.tx, key, headers, b"") {
+        companion_respond(mut conn, http.Response.status(400))
+        return
+    }
+    conn.ws = .Some(Realtime { heartbeat: now + 25 * SECOND, auth_until: now + 20 * SECOND, fragment: std.bytes.Bytes.new() })
+    conn.ws_text("0{\"sid\":\"${uid.text()}\",\"upgrades\":[],\"pingInterval\":25000,\"pingTimeout\":20000,\"maxPayload\":1000000}")
+}
+
+priv fn CompanionConn.ws_text(mut conn: CompanionConn, text: str) {
+    http.ws_encode_frame_into(mut conn.tx, true, 1, std.bytes.of_str(text), .None)
+}
+
+priv fn CompanionConn.ws_close(mut conn: CompanionConn, code: u16) {
+    if conn.closing { return }
+    http.ws_encode_frame_into(mut conn.tx, true, 8, [(code / 256).to_u8(), (code % 256).to_u8()], .None)
+    conn.closing = true
+}
+
+priv fn companion_ws_tick(mut conn: CompanionConn, snapshot: CompanionSnapshot, events: Vec<CompanionEvent>, now: u64) {
+    let .Some(ws) = conn.ws.clone() else { return }
+    if conn.closing { return }
+    if conn.tx.len() > 1_048_576 { conn.closing = true; return }
+    if ws.token.is_empty() {
+        if now >= ws.auth_until { conn.ws_close(1008); return }
+    } else {
+        if !token_present(snapshot, ws.token) { conn.ws_close(1008); return }
+        if ws.player is .Some(old) && old != snapshot.player {
+            conn.ws_text("42$REALTIME,[\"state-update\",${companion_state(snapshot.player)}]")
+            if conn.ws is .Some(existing) {
+            let current = existing.clone()
+            current.player = .Some(snapshot.player.clone())
+            conn.ws = .Some(move current)
+        }
+        }
+        for event in events {
+            match event {
+                .PlaylistCreated { item } => conn.ws_text("42$REALTIME,[\"playlist-created\",${std.json.encode(item)}]"),
+                .PlaylistDeleted { id } => conn.ws_text("42$REALTIME,[\"playlist-deleted\",${std.json.encode(id)}]"),
+            }
+            if conn.tx.len() > 1_048_576 { conn.closing = true; return }
+        }
+    }
+    if ws.heartbeat <= now {
+        if ws.awaiting_pong { conn.ws_close(1008); return }
+        conn.ws_text("2")
+        if conn.ws is .Some(existing) {
+            let current = existing.clone()
+            current.heartbeat = now + 20 * SECOND
+            current.awaiting_pong = true
+            conn.ws = .Some(move current)
+        }
+    }
+}
+
+priv fn CompanionConn.ws_packet(mut conn: CompanionConn, payload: [u8], snapshot: CompanionSnapshot, now: u64) needs { std.sys.Random } {
+    let packet = std.bytes.to_str(payload) ?? { conn.ws_close(1007); return }
+    let .Some(ws) = conn.ws.clone() else { return }
+    if packet == "3" && ws.awaiting_pong {
+        if conn.ws is .Some(existing) {
+            let current = existing.clone()
+            current.awaiting_pong = false
+            current.heartbeat = now + 25 * SECOND
+            conn.ws = .Some(move current)
+        }
+        return
+    }
+    if packet == "1" || packet == "41$REALTIME," || packet == "40" { conn.ws_close(1000); return }
+    let prefix = "40$REALTIME,"
+    if !packet.starts_with(prefix) || !ws.token.is_empty() { return }
+    let auth = std.json.Value.parse(packet[prefix.len()..packet.len()]) ?? std.json.Value.Null
+    let token = (auth.get("token") ?? std.json.Value.Null).as_str() ?? ""
+    if companion_auth(snapshot.tokens, token) is .Some(id) {
+        let sid = std.Uuid.v4() ?? { conn.ws_close(1011); return }
+        conn.ws_text("40$REALTIME,{\"sid\":\"${sid.text()}\"}")
+        if conn.ws is .Some(existing) {
+            let current = existing.clone()
+            current.token = id.clone()
+            current.player = .Some(snapshot.player.clone())
+            conn.ws = .Some(move current)
+        }
+    } else { conn.ws_text("44$REALTIME,{\"message\":\"Authentication not provided or invalid\"}") }
+}
+
+priv fn companion_ws_read(mut conn: CompanionConn, snapshot: CompanionSnapshot, now: u64) needs { std.sys.Random } {
+    while !conn.closing {
+        match http.ws_decode_frame(conn.rx.view_of(), WS_LIMIT) {
+            .Incomplete => return,
+            .TooLarge { .. } => { conn.ws_close(1009); return },
+            .Malformed => { conn.ws_close(1002); return },
+            .Frame { frame, consumed } => {
+                conn.rx.consume(consumed)
+                if !frame.masked { conn.ws_close(1002); return }
+                let .Some(ws) = conn.ws.clone() else { return }
+                let partial = !ws.fragment.is_empty()
+                match frame.opcode {
+                    8 => conn.ws_close(1000),
+                    9 => http.ws_encode_frame_into(mut conn.tx, true, 10, frame.payload, .None),
+                    10 => (),
+                    1 => {
+                        if partial { conn.ws_close(1002); return }
+                        if frame.fin { conn.ws_packet(frame.payload, snapshot, now) }
+                        else if conn.ws is .Some(existing) {
+            let current = existing.clone()
+                            current.fragment.push_bytes(frame.payload)
+                            conn.ws = .Some(move current)
+                        }
+                    },
+                    0 => {
+                        if !partial { conn.ws_close(1002); return }
+                        if ws.fragment.len() + frame.payload.len() > WS_LIMIT { conn.ws_close(1009); return }
+                        let complete = std.bytes.Bytes.new()
+                        if conn.ws is .Some(existing) {
+            let current = existing.clone()
+                            current.fragment.push_bytes(frame.payload)
+                            if frame.fin { complete = std.mem.replace(mut current.fragment, std.bytes.Bytes.new()) }
+                            conn.ws = .Some(move current)
+                        }
+                        if frame.fin { conn.ws_packet(complete.view_of(), snapshot, now) }
+                    },
+                    _ => { conn.ws_close(1003); return },
+                }
+                if conn.tx.len() > 1_048_576 { conn.closing = true; return }
+            },
+        }
+    }
+}

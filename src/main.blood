@@ -42,6 +42,11 @@ priv enum IntegrationAction {
     Update { id: u64, sender: str, open: bool },
 }
 
+/// A companion app that waits for the user. `decided` keeps the details until the server closes the window.
+priv struct Approval { id: u64, window: str, app_name: str, code: str, decided: bool }
+
+priv const MAX_PLAYLIST_REQUESTS: u64 = 32
+
 pub struct App {
     config: ConfigStore
     player: PlayerState
@@ -61,6 +66,12 @@ pub struct App {
     new_playback: bool
     integration_action: Option<IntegrationAction>
     update_sender: Option<str>
+    script: str
+    pairing_until: u64
+    approvals: Vec<Approval>
+    playlist_requests: Vec<u64>
+    companion_replies: Vec<(u64, CompanionReply)>
+    companion_events: Vec<CompanionEvent>
 }
 
 pub fn App.new(move config: ConfigStore) -> App {
@@ -71,6 +82,7 @@ pub fn App.new(move config: ConfigStore) -> App {
         },
         signing_in: false, premium_redirected: false, recovered: false, done: false, pending_link: .None,
         lastfm_available: false, new_playback: false, integration_action: .None, update_sender: .None,
+        script: "", pairing_until: 0, approvals: [], playlist_requests: [], companion_replies: [], companion_events: [],
         link_end: 0, pending_url: .None, url_end: 0, main_bounds_end: 0, mini_bounds_end: 0, progress: "",
     }
 }
@@ -97,7 +109,7 @@ pub fn command_allowed(label: str, origin: str, command: str) -> bool {
             "companion_tokens" | "companion_revoke" | "lastfm_authenticate" | "lastfm_sign_out" | "check_update" => true,
             _ => false,
         },
-        "miniplayer" => match command { "open_window" | "player_get" | "player_command" | "close_window" => true, _ => false },
+        "miniplayer" => match command { "open_window" | "player_get" | "player_command" | "close_window" | "drag_window" => true, _ => false },
         _ => command == "companion_pending" || command == "companion_decide",
     }
 }
@@ -193,7 +205,17 @@ priv fn handle_remote(mut app: App, move event: RemoteEvent, sender: str, now: u
         },
         .Store { queue, like, volume, muted, ad } => { let _ = player_apply_store(mut app.player, move queue, like, volume, muted, ad) },
         .NewPlayback => { app.new_playback = true },
-        .PlaylistCreated { .. } | .PlaylistDeleted { .. } | .Playlists { .. } => {},
+        .PlaylistCreated { playlist } => app.companion_events.push(.PlaylistCreated { item: move playlist }),
+        .PlaylistDeleted { id } => app.companion_events.push(.PlaylistDeleted { id: move id }),
+        .Playlists { id, playlists } => {
+            for i in 0..app.playlist_requests.len() {
+                let request = app.playlist_requests[i]
+                if playlist_request_id(request) != id { continue }
+                let _ = app.playlist_requests.remove(i) ?? 0
+                app.companion_replies.push((request, if playlists is .Some(items) { .Playlists { items: items.clone() } } else { .Rejected }))
+                break
+            }
+        },
     }
 }
 
@@ -225,6 +247,7 @@ priv fn do_command(mut app: App, label: str, sender: str, command: str, args: st
         "memory_set" => {
             let .Some(enabled) = field(args, "companionServerAuthWindowEnabled").as_bool() else { fail BridgeError { message: "invalid arguments" } }
             app.memory.companion_server_auth_window_enabled = enabled
+            if !enabled { app.pairing_until = 0 } else if app.pairing_until == 0 { app.pairing_until = now + PAIRING_WINDOW }
         },
         "player_get" => { return as_value(app.player) },
         "player_command" => execute_player(read_string(args, "command")?, field(args, "value"))?,
@@ -246,11 +269,139 @@ priv fn do_command(mut app: App, label: str, sender: str, command: str, args: st
             app.done = true
         },
         "close_window" => { close_window(mut app, label) },
-        "companion_tokens" => { return as_value(Vec.new<str>()) },
-        "companion_pending" => {},
+        "drag_window" => { desktop_call("drag", label) },
+        "companion_tokens" => { return companion_apps(app.config.current) },
+        "companion_revoke" => {
+            let id = read_string(args, "id")?
+            let next = app.config.current.clone()
+            next.integrations.companion_server_auth_tokens = tokens_without(app.config.current, { token => token.id == id })
+            let _ = app.config.save(next) catch { std.sys.IoError { .. } => { fail BridgeError { message: "Could not save token revocation" } } }
+        },
+        "companion_pending" => {
+            for item in app.approvals {
+                if !item.decided && label == "authorize-${item.window}" && read_string(args, "id")? == item.window {
+                    let out = std.json.object()
+                    out.push("appName", json_str(item.app_name)); out.push("code", json_str(item.code))
+                    return out.finish()
+                }
+            }
+        },
+        "companion_decide" => {
+            let .Some(allow) = field(args, "allow").as_bool() else { fail BridgeError { message: "invalid arguments" } }
+            if label != "authorize-${read_string(args, "id")?}" { fail BridgeError { message: "invalid arguments" } }
+            decide(mut app, label, allow)
+        },
         _ => fail BridgeError { message: "integration unavailable" },
     }
     .Null
+}
+
+priv fn companion_apps(config: Config) -> std.json.Value {
+    // Everything but the hash.
+    let out: Vec<std.json.Value> = []
+    for token in config.integrations.companion_server_auth_tokens {
+        let item = std.json.object()
+        item.push("id", json_str(token.id)); item.push("appId", json_str(token.app_id))
+        item.push("appName", json_str(token.app_name)); item.push("appVersion", json_str(token.app_version))
+        out.push(item.finish())
+    }
+    std.json.Value.List { items: (move out).items }
+}
+
+priv fn tokens_without(config: Config, drop: CompanionToken -> bool) -> Vec<CompanionToken> {
+    let out: Vec<CompanionToken> = []
+    for token in config.integrations.companion_server_auth_tokens { if !drop(token) { out.push(token.clone()) } }
+    out
+}
+
+/// The page accepts only 32-character request ids.
+priv fn playlist_request_id(id: u64) -> str {
+    let digits = "$id"
+    let out = ""
+    for _ in digits.len()..32 { out.push("0") }
+    out.push(digits)
+    out
+}
+
+priv fn decide(mut app: App, label: str, allow: bool) {
+    for i in 0..app.approvals.len() {
+        if label == "authorize-${app.approvals[i].window}" && !app.approvals[i].decided {
+            app.approvals[i].decided = true
+            app.companion_replies.push((app.approvals[i].id, if allow { .Accepted } else { .Rejected }))
+        }
+    }
+}
+
+priv fn open_approval(mut app: App, id: u64, window: str, app_name: str, code: str) -> bool needs { CoreHost } {
+    let label = "authorize-$window"
+    let url = "lyra://app/authorize.html"
+    desktop_call("script", label, app.script)
+    desktop_call("frames", label, url)
+    desktop_call("main_frames", label, url)
+    app.approvals.push(Approval { id: id, window: window.clone(), app_name: app_name.clone(), code: code.clone(), decided: false })
+    if CoreHost.call("open", label, "url=$url?id=$window\ntitle=Companion access\nwidth=480\nheight=360\nresizable=0\n") != 0 {
+        let _ = app.approvals.pop() ?? { return false }
+        return false
+    }
+    desktop_call("attention", label)
+    true
+}
+
+/// Save first. The app gets its token only after the hash is on disk and pairing is closed.
+priv fn store_token(mut app: App, deadline: u64, token: CompanionToken, now: u64) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if app.pairing_until == 0 || app.pairing_until != deadline || now >= deadline { return false }
+    let next = app.config.current.clone()
+    let tokens = tokens_without(app.config.current, { old => old.app_id == token.app_id })
+    tokens.push(token.clone())
+    next.integrations.companion_server_auth_tokens = move tokens
+    let _ = app.config.save(next) catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Lyra: could not save the companion token"); return false } }
+    close_pairing(mut app)
+    true
+}
+
+priv fn close_pairing(mut app: App) {
+    app.pairing_until = 0
+    app.memory.companion_server_auth_window_enabled = false
+}
+
+pub fn companion_request(mut app: App, move request: CompanionRequest, now: u64) needs { CoreHost, std.sys.Fs, std.sys.Stdio } {
+    match request {
+        .Command { id, command, data } => {
+            let done = (try execute_player(command, data)).is_ok()
+            app.companion_replies.push((id, if done { .Accepted } else { .Rejected }))
+        },
+        .OpenApproval { id, window, app_name, code } => {
+            if !open_approval(mut app, id, window, app_name, code) { app.companion_replies.push((id, .Rejected)) }
+        },
+        .CloseApproval { window } => {
+            for i in 0..app.approvals.len() {
+                if app.approvals[i].window == window { let _ = app.approvals.remove(i) ?? { return }; break }
+            }
+            desktop_call("close", "authorize-$window")
+        },
+        .Playlists { id } => {
+            if !is_music(CoreHost.query("url", "main")) { app.companion_replies.push((id, .Rejected)); return }
+            // The server gives up on its own, so an unanswered request only has to leave this list.
+            if app.playlist_requests.len() == MAX_PLAYLIST_REQUESTS { let _ = app.playlist_requests.remove(0) ?? 0 }
+            app.playlist_requests.push(id)
+            desktop_call("eval", "main", remote_script("playlists", json_str(playlist_request_id(id))))
+        },
+        .StoreToken { id, deadline, token } => {
+            let stored = store_token(mut app, deadline, token, now)
+            app.companion_replies.push((id, if stored { .Accepted } else { .Rejected }))
+        },
+        .ClearPairing { deadline } => { if app.pairing_until == deadline { close_pairing(mut app) } },
+        .Error { message } => { app.memory.companion_server_error = move message },
+    }
+}
+
+priv fn companion_snapshot(app: App) -> CompanionSnapshot {
+    let integrations = app.config.current.integrations
+    CompanionSnapshot {
+        player: app.player.clone(), tokens: integrations.companion_server_auth_tokens.clone(),
+        enabled: integrations.companion_server_enabled, cors: integrations.companion_server_cors_wildcard_enabled,
+        pairing_until: app.pairing_until,
+    }
 }
 
 priv fn page_message(mut app: App, label: str, sender: str, body: str, now: u64) needs { CoreHost, std.sys.Fs, std.sys.Stdio } {
@@ -303,6 +454,7 @@ priv fn close_window(mut app: App, label: str) needs { CoreHost, std.sys.Fs, std
     if label == "main" {
         if std.os.macos() || app.config.current.general.hide_to_tray_on_close { desktop_call("hide", "main") } else { quit(mut app) }
     } else {
+        decide(mut app, label, false)
         desktop_call("close", label)
         if label == "miniplayer" { focus_window("main") }
     }
@@ -460,19 +612,28 @@ priv fn update_desktop(mut app: App, previous: Config, prior_player: PlayerState
     if progress != app.progress { desktop_call("progress", "main", progress); app.progress = move progress }
 }
 
-priv fn run_events(mut app: App, discord: std.sync.Channel<DiscordInput>, discord_results: std.sync.Channel<bool>, lastfm: std.sync.Channel<LastFmInput>, fm_results: std.sync.Channel<LastFmOutput>, updates: std.sync.Channel<(u64, bool)>, update_results: std.sync.Channel<UpdateResult>, waker: Option<view std.sys.Waker>, css_paths: Option<view std.sync.Channel<Option<str>>> = .None, css_changes: Option<view std.sync.Channel<str>> = .None) needs { CoreHost, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+priv fn run_events(mut app: App, discord: std.sync.Channel<DiscordInput>, discord_results: std.sync.Channel<bool>, lastfm: std.sync.Channel<LastFmInput>, fm_results: std.sync.Channel<LastFmOutput>, updates: std.sync.Channel<(u64, bool)>, update_results: std.sync.Channel<UpdateResult>, waker: Option<std.sys.Waker>, companion: Companion, css_paths: Option<view std.sync.Channel<Option<str>>> = .None, css_changes: Option<view std.sync.Channel<str>> = .None) needs { CoreHost, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     let config = app.config.current.clone()
     let notifications = Notifications.new(config.general.show_notification_on_song_change, config.playback.continue_where_you_left_off, config.state.last_url, config.state.last_video_id)
     if css_paths is .Some(paths) { let _ = paths.try_send(css_path(app.config.current)) }
+    companion.update(companion_snapshot(app))
     while !app.done {
         let before = app.config.current.clone()
         let player = app.player.clone()
         let memory = app.memory.clone()
+        let pairing = app.pairing_until
         let event = CoreHost.pump(timeout_for(app, std.sys.Clock.now()))
         let now = std.sys.Clock.now()
         if !event.is_empty() { handle_host_event(mut app, event, now) }
         if !app.done {
+            while companion.receive() is .Some(request) { companion_request(mut app, move request, now) }
             finish_due(mut app, now)
+            // Before the replies: a new token must be known when the server hands it out.
+            if app.player != player || app.config.current.integrations != before.integrations || app.pairing_until != pairing {
+                companion.update(companion_snapshot(app))
+            }
+            for pair in std.mem.replace(mut app.companion_replies, []) { let (id, answer) = pair; companion.answer(id, answer.clone()) }
+            for event in std.mem.replace(mut app.companion_events, []) { companion.publish(event.clone()) }
             let path = css_path(app.config.current)
             if path != css_path(before) && css_paths is .Some(paths) { let _ = paths.try_send(path.clone()) }
             if css_changes is .Some(changes) {
@@ -536,9 +697,9 @@ priv fn run_events(mut app: App, discord: std.sync.Channel<DiscordInput>, discor
 priv fn lastfm_host_result(result: LastFmOutput) -> LastFmInput needs { CoreHost } {
     match result {
         .ReadSession => {
-            // Query ABI reports an empty value for missing or inaccessible secrets.
+            // An empty value means that nobody signed in yet.
             let secret = CoreHost.query("secret", "lastfm")
-            .HostResult { ok: !secret.is_empty(), key: if secret.is_empty() { .None } else { .Some(move secret) } }
+            .HostResult { ok: true, key: if secret.is_empty() { .None } else { .Some(move secret) } }
         },
         .WriteSession(key) => .HostResult { ok: CoreHost.call("secret", "lastfm", key.clone() ?? "") == 0, key: .None },
         .Browser(url) => {
@@ -551,7 +712,7 @@ priv fn lastfm_host_result(result: LastFmOutput) -> LastFmInput needs { CoreHost
     }
 }
 
-pub fn run_app(mut app: App, css_paths: Option<view std.sync.Channel<Option<str>>> = .None, css_changes: Option<view std.sync.Channel<str>> = .None) needs { CoreHost, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Process, std.sys.Random, std.os.Libc, HostWake, DiscordPipe, std.tasks.Tasks, http.Client } {
+pub fn run_app(mut app: App, css_paths: Option<view std.sync.Channel<Option<str>>> = .None, css_changes: Option<view std.sync.Channel<str>> = .None) needs { CoreHost, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Poll, std.sys.Net, std.sys.Process, std.sys.Random, std.os.Libc, HostWake, DiscordPipe, CompanionBonjour, std.tasks.Tasks, http.Client } {
     let discord = std.sync.Channel.unbounded<DiscordInput>()
     let discord_results = std.sync.Channel.unbounded<bool>()
     let startup = std.sync.Channel.new<std.sys.Poller>(1)
@@ -566,6 +727,10 @@ pub fn run_app(mut app: App, css_paths: Option<view std.sync.Channel<Option<str>
     defer fm_results.release()
     defer updates.release()
     defer update_results.release()
+    let companion = Companion.new()
+    defer Companion.release(move companion)
+    let local_path = if std.os.windows() { "" } else { companion_ipc_path() }
+    let with_companion = !std.os.args().contains("--disable_companion_server")
     let options = discord_options()
     app.lastfm_available = lastfm_available()
     let credentials = lastfm_credentials()
@@ -583,26 +748,35 @@ pub fn run_app(mut app: App, css_paths: Option<view std.sync.Channel<Option<str>
                 let failed = move item
                 std.sys.Poll.close(mut failed) ?? ()
                 if (move w) is .Ok(handle) { std.sys.Waker.release(move handle) }
-                .None
+                Option<std.sys.Waker>.None
             },
         }
-    } else { .None }
+    } else { Option<std.sys.Waker>.None }
     if wake.is_none() { startup.close(); app.memory.discord_presence_connection_failed = app.config.current.integrations.discord_presence_enabled }
     scope {
         let discord_task = fork { discord_run(discord, discord_results, startup) }
         let fm_task = fork { lastfm_run(lastfm, fm_results) }
         let update_task = fork {
-            while updates.recv() is .Ok((id, open)) { check_update(id, open, update_results) }
+            while (try updates.recv()) is .Ok((id, open)) { check_update(id, open, update_results) }
         }
-        run_events(mut app, discord, discord_results, lastfm, fm_results, updates, update_results, if wake is .Some(w) { .Some(w) } else { .None }, css_paths, css_changes)
+        let companion_task = fork {
+            if with_companion {
+                companion.run(http.ANY_ADDR, COMPANION_PORT, local_path) catch {
+                    std.sys.IoError { .. } => std.sys.Stdio.eprintln("Lyra: could not start the companion server on port $COMPANION_PORT"),
+                }
+            }
+        }
+        run_events(mut app, discord, discord_results, lastfm, fm_results, updates, update_results, wake, companion, css_paths, css_changes)
         // Close before joining. Wake Discord's native poller even when Discord is disabled.
         discord.close()
         lastfm.close()
         updates.close()
+        companion.stop()
         if wake is .Some(w) { w.wake() }
         discord_task.join_ok()
         fm_task.join_ok()
         update_task.join_ok()
+        companion_task.join_ok()
     }
     if (move wake) is .Some(w) { std.sys.Waker.release(move w) }
 }
@@ -623,6 +797,7 @@ priv fn install_ui(root: str) -> str needs { CoreHost, std.sys.Fs } fails { Brid
 
 priv fn open_main(mut app: App, root: str) needs { CoreHost, std.sys.Fs } fails { BridgeError } {
     let bridge = install_ui(root)?
+    app.script = bridge.clone()
     let config = app.config.current
     let restored = if config.playback.continue_where_you_left_off { last_page(config) ?? HOME } else { HOME }
     // Canonicalize before placing the URL in the Host's line protocol.
@@ -668,7 +843,7 @@ priv fn asset_root(exe: str) -> str needs { std.sys.Fs } fails { BridgeError } {
     fail BridgeError { message: "could not find Lyra assets: expected ui/ and inject/ beside the executable, in Contents/Resources, /usr/share/lyra, or the Blood package folder" }
 }
 
-priv fn start() -> u8 needs { Host, HostWake, DiscordPipe, std.sys.Threads, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Process, std.sys.Random, std.os.Libc, std.tasks.Tasks, http.Client } {
+priv fn start() -> u8 needs { Host, HostWake, DiscordPipe, CompanionBonjour, std.sys.Threads, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Process, std.sys.Random, std.os.Libc, std.tasks.Tasks, http.Client } {
     let dir = config_dir() catch { ConfigError { message } => { std.sys.Stdio.eprintln("Lyra: $message"); return 1 } }
     let argv = std.os.args()
     let lines = std.text.join(argv, "\n")
@@ -694,5 +869,5 @@ priv fn start() -> u8 needs { Host, HostWake, DiscordPipe, std.sys.Threads, std.
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, Host, HostWake, DiscordPipe, std.os.Libc, std.sys.Threads.Live, std.tasks.PoolTasks, IntegrationHttps } { start() }
+    provide { std.sys.Host, Host, HostWake, DiscordPipe, CompanionBonjour, std.os.Libc, std.sys.Threads.Live, std.tasks.PoolTasks, IntegrationHttps } { start() }
 }

@@ -820,6 +820,13 @@ int32_t lyra_host_call(const uint8_t *o, size_t on, const uint8_t *t, size_t tn,
         else if ([op isEqual:@"hide"]) [w orderOut:nil];
         else if ([op isEqual:@"focus"]) focus(w);
         else if ([op isEqual:@"minimize"]) [w miniaturize:nil];
+        else if ([op isEqual:@"drag"]) {
+            if (!(NSEvent.pressedMouseButtons & 1)) return LYRA_OK;
+            // The press went to the page, so it is not the current event anymore.
+            [w performWindowDragWithEvent:[NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:w.mouseLocationOutsideOfEventStream
+                modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:w.windowNumber context:nil
+                eventNumber:0 clickCount:1 pressure:1]];
+        }
         else if ([op isEqual:@"unminimize"]) [w deminiaturize:nil];
         else if ([op isEqual:@"close"]) closePage(page);
         else if ([op isEqual:@"reload"]) [web reload];
@@ -851,7 +858,7 @@ int32_t lyra_host_call(const uint8_t *o, size_t on, const uint8_t *t, size_t tn,
         } else if ([op isEqual:@"eval"]) [web evaluateJavaScript:payload completionHandler:nil];
         else if ([op isEqual:@"free"]) {
             noArg(web, "_clearBackForwardCache");
-            // These private selectors are also guarded in the Rust host.
+            // These private selectors are also guarded by noArg.
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
             noArg(web.configuration.processPool, "_clearWebProcessCache");
