@@ -23,5 +23,6 @@ Central index for Lyra's architecture, player bridge, release workflow and visua
 ## Media & Brand
 
 - **Brand mark**: [`lyra-mark.svg`](brand/lyra-mark.svg), [`favicon.ico`](brand/favicon.ico)
+- **App icons**: `icons/icon.icns` has the margin macOS expects (824 of 1024 pixels). `icon.ico` and the PNG files fill the canvas, as Windows and Linux expect
 - **Screenshots**: [`docs/screenshots/`](screenshots/), captured from the running macOS app
 - **Demo video**: [`docs/demo/`](demo/)

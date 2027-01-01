@@ -12,7 +12,7 @@ mod state;
 mod updates;
 mod ytm;
 
-use tauri::{Manager, RunEvent};
+use tauri::Manager;
 
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info,tao=error")).init();
@@ -60,10 +60,10 @@ fn main() {
         })
         .build(tauri::generate_context!())
         .expect("build Lyra")
-        .run(|app, event| {
+        .run(|_app, _event| {
             #[cfg(target_os = "macos")]
-            if let RunEvent::Reopen { .. } = event {
-                desktop::show_main(app);
+            if let tauri::RunEvent::Reopen { .. } = _event {
+                desktop::show_main(_app);
             }
         });
 }

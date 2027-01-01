@@ -1,9 +1,9 @@
-use std::{process::Stdio, time::Duration};
+use std::time::Duration;
 
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     sync::watch,
-    time::{Instant, sleep},
+    time::Instant,
 };
 
 use super::{Context, PlayerState, transform_player_state};
@@ -15,6 +15,7 @@ pub(super) async fn run(ctx: &Context, port: u16) {
 async fn advertise(port: u16) {
     #[cfg(target_os = "macos")]
     loop {
+        use std::process::Stdio;
         let child = tokio::process::Command::new("/usr/bin/dns-sd")
             .args(["-R", "", "_ytmdesktop._tcp", "local", &port.to_string()])
             .stdin(Stdio::null())
@@ -29,7 +30,7 @@ async fn advertise(port: u16) {
             },
             Err(error) => log::warn!("companion Bonjour registration: {error}"),
         }
-        sleep(Duration::from_secs(5)).await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -100,7 +101,7 @@ async fn ipc(ctx: &Context) {
             Some(_) = clients.join_next(), if !clients.is_empty() => {},
             result = listener.accept(), if clients.len() < 64 => match result {
                 Ok((socket, _)) => { clients.spawn(client(socket, ctx.player.subscribe())); }
-                Err(error) => { log::warn!("companion IPC accept: {error}"); sleep(Duration::from_millis(100)).await; }
+                Err(error) => { log::warn!("companion IPC accept: {error}"); tokio::time::sleep(Duration::from_millis(100)).await; }
             }
         }
     }
