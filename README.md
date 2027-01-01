@@ -119,7 +119,7 @@ Settings and environment variables: [Project structure](docs/architectures/02.ST
 
 ## Ad blocking
 
-On by default, and you can switch it off in Settings, Playback. It changes nothing for YouTube Premium members. Blocking ads is against the YouTube terms of service, and [Premium](https://music.youtube.com/music_premium) is the way to listen without ads that pays the artists.
+No YouTube Premium? Lyra blocks the ads between songs for free accounts and when you are signed out. It is on by default, and you can switch it off in Settings, Playback. With Premium there are no ads to block, so nothing changes. Blocking ads is against the YouTube terms of service, and [Premium](https://music.youtube.com/music_premium) is the way to listen without ads that pays the artists.
 
 ## Companion API
 
