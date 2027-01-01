@@ -20,7 +20,7 @@ extern "C" {
 #define LYRA_UNSUPPORTED (-2)
 
 /* `data_dir` is the settings folder. `args` are the command line arguments, separated by '\n'.
- * Starts the app object, and takes the single-instance lock. */
+ * Creates that folder, starts the app object, and takes the single-instance lock. */
 int32_t lyra_host_init(const uint8_t *data_dir, size_t data_dir_len, const uint8_t *args, size_t args_len);
 
 /* Runs the event loop until an event is queued or `timeout_ms` passes (UINT32_MAX: no limit),

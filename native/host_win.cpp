@@ -455,6 +455,7 @@ int32_t lyra_host_init(const uint8_t *dir, size_t dn, const uint8_t *args, size_
         return other && SendMessageTimeoutW(other, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&message), SMTO_ABORTIFHUNG | SMTO_BLOCK, 5000, &accepted) && accepted
             ? LYRA_SECOND_INSTANCE : LYRA_FAILED;
     }
+    if (!CreateDirectoryW(path.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) return LYRA_FAILED;
     wake_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (!wake_event || FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return LYRA_FAILED;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
