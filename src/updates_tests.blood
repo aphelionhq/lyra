@@ -1,0 +1,74 @@
+namespace lyra
+
+test "updates compare SemVer precedence and accept missing releases" {
+    for pair in [("v1.10.0", true), ("v1.9.0-rc.1", false), ("1.9.0+new", false), ("v1.8.0", false)] {
+        let (tag, available) = pair
+        let info = release_info("1.9.0", .Some(UpdateRelease { tag_name: tag.clone(), html_url: "${RELEASE_REPO}releases/tag/$tag" }))?
+        assert info.available == available
+    }
+    assert std.json.encode(release_info("1.9.0", .None)?) == "{\"current\":\"1.9.0\",\"latest\":null,\"available\":false,\"url\":null}"
+}
+
+test "updates reject a different repository and normalized path escape" {
+    for url in ["https://evil.example/releases/tag/v2", "https://github.com/aphelionhq/lyra-fork/releases/", "https://github.com/aphelionhq/lyra/../../other/project/", "https://github.com/aphelionhq/lyra/%2e%2e/other/project/"] {
+        let release = UpdateRelease { tag_name: "2.0.0", html_url: url.clone() }
+        assert (try release_info("1.0.0", .Some(move release))).is_err()
+    }
+}
+
+// Opt-in so ordinary unit tests work offline and send no external requests.
+test "updates native HTTPS smoke" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if std.sys.Env.var("LYRA_TEST_HTTPS") == .Some("1") {
+            provide { IntegrationHttps } {
+                let info = update_at(UPDATE_ENDPOINT, VERSION)?
+                assert info.current == VERSION
+            }
+        }
+    }
+}
+
+fn integration_fake_request(fd: std.os.Fd, mut bytes: std.bytes.Bytes) -> http.WireRequest needs { std.sys.Net } fails { std.sys.IoError } {
+    let scan: u64 = 0
+    loop {
+        match http.next_request(bytes.view_of(), mut scan, 16_384) {
+            .Whole { req } => return req,
+            .Refused { .. } => fail std.sys.io(.Invalid, "fake server rejected request"),
+            .More => {},
+        }
+        if std.sys.Net.recv(fd, mut bytes)? == 0 { fail std.sys.io(.BrokenPipe, "fake server reached EOF") }
+    }
+}
+
+fn integration_fake_reply(fd: std.os.Fd, status: str, payload: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.send(fd, "HTTP/1.1 $status\r\nContent-Type: application/json\r\nContent-Length: ${payload.len()}\r\nConnection: close\r\n\r\n$payload")?
+}
+
+
+test "updates make a single GitHub-shaped request over loopback" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, tls.awslc.Sys, tls.awslc.Live, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
+        let ports = std.sync.Channel.new<u16>(1)
+        defer std.sync.Channel.release(move ports)
+        scope {
+            let server = fork {
+                defer ports.close()
+                let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+                defer std.sys.Net.close_quiet(move listener)
+                ports.send(std.sys.Net.local_port(listener)?)
+                let conn = std.sys.Net.accept(listener)?
+                defer std.sys.Net.close_quiet(move conn)
+                let bytes = std.bytes.Bytes.new()
+                let req = integration_fake_request(conn, mut bytes)?
+                if req.head.method != .Get || !(bytes.to_str() ?? "").starts_with("GET /releases/latest HTTP/1.1") { fail std.sys.io(.Invalid, "unexpected HTTP request") }
+                integration_fake_reply(conn, "200 OK", "{\"tag_name\":\"v1.10.0\",\"html_url\":\"https://github.com/aphelionhq/lyra/releases/tag/v1.10.0\"}")?
+            }
+            let port = ports.recv() ?? 0
+            let info = try update_at("http://127.0.0.1:$port/releases/latest", "1.9.0")
+            std.tasks.Task.join(move server)?
+            let .Ok(info) = info else { assert false
+                return }
+            assert info.available
+            assert info.latest == .Some("1.10.0")
+        }
+    }
+}

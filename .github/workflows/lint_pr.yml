@@ -35,6 +35,6 @@ jobs:
             || [[ "$BRANCH" =~ ^LRA-[0-9]{3,}/($types)-[a-z0-9]+(-[a-z0-9]+)*$ ]]; then
             echo "ok: $BRANCH"
           else
-            echo "::error::Branch '$BRANCH' must be LRA-<number>/<type>-<description>, e.g. LRA-001/feat-rust-player"
+            echo "::error::Branch '$BRANCH' must be LRA-<number>/<type>-<description>, e.g. LRA-008/feat-blood-rewrite"
             exit 1
           fi

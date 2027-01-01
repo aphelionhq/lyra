@@ -1,0 +1,36 @@
+/// Silent song-change notifications. The main thread owns this state and delivers returned text.
+namespace lyra
+
+pub struct Notifications {
+    priv enabled: bool
+    priv last_id: str
+}
+
+pub fn Notifications.new(enabled: bool, resume: bool, last_url: str, last_video_id: str) -> Notifications {
+    let last_id = if resume { notification_resume_id(last_url) ?? last_video_id.clone() } else { "" }
+    Notifications { enabled: enabled, last_id: last_id }
+}
+
+fn notification_resume_id(raw: str) -> str fails { std.Malformed, NotFound } {
+    let url = std.url.parse(raw)?
+    if url.scheme != "https" || url.host != "music.youtube.com" || url.path != "/watch" { fail NotFound {} }
+    std.url.query_param(url.query ?? "", "v")?
+}
+
+pub fn Notifications.configure(mut n: Notifications, enabled: bool, current: PlayerState) {
+    if !n.enabled && enabled {
+        if current.video_details is .Some(song) { n.last_id = song.id.clone() }
+    }
+    n.enabled = enabled
+}
+
+pub fn Notifications.player_changed(mut n: Notifications, state: PlayerState) -> Option<str> {
+    if !n.enabled { return .None }
+    let .Some(song) = state.video_details else { return .None }
+    if !state.has_full_metadata || state.track_state != PLAYING || state.ad_playing || song.id.is_empty()
+        || song.id == n.last_id || song.title.trim().is_empty() || song.author.trim().is_empty() { return .None }
+    n.last_id = song.id.clone()
+    // Host uses the first newline as its title/body delimiter.
+    let title = song.title.replace("\n", " ")
+    .Some("$title\n${song.author}")
+}

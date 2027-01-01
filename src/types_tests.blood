@@ -3,3 +3,10 @@ namespace lyra
 test "player state uses the JSON names of the companion API" {
     assert std.json.encode(PlayerState.empty()) == "{\"videoDetails\":null,\"playlistId\":null,\"trackState\":-1,\"queue\":null,\"videoProgress\":0.0,\"volume\":0,\"muted\":false,\"adPlaying\":false,\"hasFullMetadata\":false}"
 }
+
+test "the version matches package.blood" {
+    provide { std.sys.Host } {
+        let manifest = std.sys.Fs.read_text("package.blood")?
+        assert manifest.contains("version: \"${VERSION}\"")
+    }
+}

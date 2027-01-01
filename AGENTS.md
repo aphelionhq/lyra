@@ -4,11 +4,11 @@ Guidance for AI agents working in this repository (`lyra`).
 
 ## What this is
 
-A Rust (Tauri 2) port of [ytmdesktop](https://github.com/ytmdesktop/ytmdesktop). Read [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) before a structural change and [`docs/architectures/02.STRUCTURE-PROJECT.md`](docs/architectures/02.STRUCTURE-PROJECT.md) for the module map.
+A port of [ytmdesktop](https://github.com/ytmdesktop/ytmdesktop) in [Blood](https://github.com/anomalyco/blood), a pre-alpha language. Versions up to 0.1.0 were written in Rust, there is no Rust left. Read [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) before a structural change and [`docs/architectures/02.STRUCTURE-PROJECT.md`](docs/architectures/02.STRUCTURE-PROJECT.md) for the module map.
 
 ## Non-negotiables
 
-1. **The remote page gets two commands**, `ytm_event` and `open_window`. Never widen `capabilities/youtube-music.json`, and validate everything the page sends.
+1. **The remote page gets two commands**, `ytm_event` and `open_window`. Never widen that list in `src/bridge.blood`, and validate everything the page sends.
 2. **Keep the companion API compatible** with ytmdesktop v1: routes, fields, error codes, limits.
 3. **No secrets in `config.json` or the logs.** Token hashes only, and the OS keychain for Last.fm.
 4. **No HTML from the player.** `textContent` in `ui/`, DOM calls in `inject/`. YouTube Music enforces Trusted Types.
@@ -17,17 +17,21 @@ A Rust (Tauri 2) port of [ytmdesktop](https://github.com/ytmdesktop/ytmdesktop).
 
 ## Traps
 
-- `on_navigation` also runs for iframes and cannot tell them apart. The main frame is checked in `on_page_load`.
+- Blood changes without backward compatibility. `package.blood` pins the compiler. Read `~/.blood/toolchains/v<version>/share/skill/SKILL.md` before writing code, and `blood guide upgrading` before raising the pin.
+- Call the host (`native/host.h`) on the main thread only. Workers use a channel and `HostWake.wake()`.
+- `frames` covers iframes too. Narrow the page itself with `main_frames`, never with `frames` alone.
+- Blood cannot embed files. `ui/` and `inject/` ship beside the program and are found from the host query `exe`, never from the working directory: a script from a foreign folder would run in the signed-in page.
+- Links such as `lyra://play/<id>` arrive as the host event `link`, also at a cold start. Do not parse the process arguments for them.
 - WKWebView needs the Safari user agent, otherwise YouTube Music refuses the browser.
-- The `keyring` crate falls back to a mock store when its platform features are off.
 
 ## Commands
 
 ```bash
-scripts/cargo-cool.sh run                  # macOS: efficiency cores, two jobs
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test
+blood run
+blood check
+blood lint
+blood test
+scripts/host_mac_smoke/run.sh              # drive the macOS host, needs a desktop session and ffmpeg
 LYRA_TOKEN=... scripts/live-check.py       # drive the running app
 scripts/soak.py 40                         # CPU and memory over 40 minutes
 ```
