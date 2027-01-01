@@ -10,16 +10,16 @@
   const send = (name, ...args) => {
     try { invoke("ytm_event", { name, args }).catch(() => {}); } catch {}
   };
-  const report = () => {
+  const report = error => {
     if (performance.now() - lastError < 30000) return;
     lastError = performance.now();
-    send("error", "script");
+    send("error", "script", String(error?.stack ?? error).slice(0, 300));
   };
   const guard = callback => function (...args) {
     try {
       const result = callback.apply(this, args);
       return result?.then ? result.catch(report) : result;
-    } catch { report(); }
+    } catch (error) { report(error); }
   };
   const primary = item => item?.playlistPanelVideoRenderer ??
     item?.playlistPanelVideoWrapperRenderer?.primaryRenderer?.playlistPanelVideoRenderer;
@@ -114,7 +114,7 @@
             reader.onerror = reject;
             reader.readAsDataURL(blob);
           });
-        } catch { report(); }
+        } catch (error) { report(error); }
       }));
     }
     if (version !== metadataVersion) return;
@@ -201,7 +201,7 @@
           } });
           wrapped.add(value);
         }
-      } catch { report(); }
+      } catch (error) { report(error); }
       return original.value.call(this, key, value);
     };
     Object.defineProperty(Map.prototype, "set", { ...original, value: patched });

@@ -498,13 +498,16 @@ fn apply_event(webview: &WebviewWindow, name: &str, args: Value) -> Result<()> {
             }
         }
         "error" => {
-            count(1)?;
-            match args[0].as_str() {
+            match array.first().and_then(Value::as_str) {
                 Some("hook") => {
                     log::warn!("YouTube Music: player hook not ready");
                     status(&state, "error: YouTube Music player hook not ready");
                 }
-                Some("script") => log::warn!("YouTube Music: injected player operation failed"),
+                Some("script") => {
+                    // Text from the page: shortened, and escaped so that it cannot forge log lines.
+                    let detail: String = args.get(1).and_then(Value::as_str).unwrap_or_default().chars().take(300).collect();
+                    log::warn!("YouTube Music: injected player operation failed: {detail:?}");
+                }
                 _ => bail!("invalid player error"),
             }
         }

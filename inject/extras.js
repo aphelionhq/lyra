@@ -345,7 +345,7 @@
       lyricPanel.append(...lyricLines.map(line => line.element), source, lyricResume);
       mountLyrics();
       if (Number.isFinite(lyricProgress)) updateLyricProgress(lyricProgress);
-    } catch { if (!abort.signal.aborted) report(); }
+    } catch (error) { if (!abort.signal.aborted) report(error); }
   }
   function syncExtras(snapshot, video) {
     guard(syncPlayerControls)(snapshot, video);

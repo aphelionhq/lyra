@@ -107,7 +107,7 @@
         const playlist = item?.playlistAddToOptionRenderer;
         return playlist?.playlistId ? [{ id: playlist.playlistId, title: runs(playlist.title) }] : [];
       }) : null);
-    } catch { report(); send("playlists", id, null); }
+    } catch (error) { report(error); send("playlists", id, null); }
   }
   async function observePlaylist(event) {
     const data = event.detail;
