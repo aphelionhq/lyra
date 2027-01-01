@@ -181,7 +181,7 @@ priv fn CompanionConn.dispatch(mut conn: CompanionConn, mut server: ServerData, 
     }
     if is_post && (path == CODE_ROUTE || path == TOKEN_ROUTE) {
         let rate = companion_limit(mut server.rate, path, conn.peer, now, 5, 60)
-        conn.rate = .Some(rate.clone())
+        conn.rate = .Some(rate)
         if rate.exceeded { companion_respond(mut conn, http.Response.no_content()) }
         else {
             match api_body(req, rx) {
@@ -213,7 +213,7 @@ priv fn CompanionConn.dispatch(mut conn: CompanionConn, mut server: ServerData, 
     let max = if path == COMMAND_ROUTE { 2 } else { 1 }
     let sec = if path == COMMAND_ROUTE { 1 } else if path == STATE_ROUTE { 5 } else { 30 }
     let rate = companion_limit(mut server.rate, path, token_id, now, max, sec)
-    conn.rate = .Some(rate.clone())
+    conn.rate = .Some(rate)
     if rate.exceeded { companion_respond(mut conn, http.Response.no_content()); return }
     if path == STATE_ROUTE { companion_respond(mut conn, api_json(200, companion_state(snapshot.player))); return }
     let id = server.id()
