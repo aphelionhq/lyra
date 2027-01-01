@@ -641,7 +641,7 @@ uint64_t lyra_host_query(const uint8_t *name, size_t nn, const uint8_t *target, 
     g_autofree char *id = g_strndup(tn ? (const char *)target : "", tn);
     g_autoptr(GString) result = g_string_new(NULL);
     if (!strcmp(key, "theme")) g_string_append(result, theme());
-    else if (!strcmp(key, "exe") || !strcmp(key, "executable")) {
+    else if (!strcmp(key, "exe")) {
         g_autofree char *path = exe_path();
         g_string_append(result, text(path));
     }

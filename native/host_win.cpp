@@ -728,7 +728,7 @@ uint64_t lyra_host_query(const uint8_t *name, size_t nn, const uint8_t *target, 
     const auto key = bytes(name, nn), id = bytes(target, tn);
     string value;
     if (key == "theme") value = theme();
-    else if (key == "exe" || key == "executable") value = utf8(exe);
+    else if (key == "exe") value = utf8(exe);
     else if (key == "webview") value = utf8(webview_version);
     else if (key == "autostart") value = RegGetValueW(HKEY_CURRENT_USER, run_key, app_id, RRF_RT_REG_SZ, nullptr, nullptr, nullptr) == ERROR_SUCCESS ? "1" : "0";
     else if (key == "secret") {
