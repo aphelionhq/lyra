@@ -214,6 +214,8 @@ pub fn create_window(app: &AppHandle) -> Result<WebviewWindow> {
                     signing_in.store(false, Ordering::Relaxed);
                     premium_redirected.store(false, Ordering::Relaxed);
                     recovered_redirect.store(false, Ordering::Relaxed);
+                    #[cfg(target_os = "macos")]
+                    log_result(window.with_webview(|webview| free_old_pages(webview.inner())), "free old pages");
                     queue_url(&state, url.clone());
                     state.ytm.refresh.send_modify(|counter| *counter = counter.wrapping_add(1));
                 }
@@ -247,6 +249,26 @@ pub fn create_window(app: &AppHandle) -> Result<WebviewWindow> {
     tauri::async_runtime::spawn(follow_config(window.clone()));
     tauri::async_runtime::spawn(save_urls(app.clone()));
     Ok(window)
+}
+
+/// WebKit keeps the processes of earlier pages, such as the sign-in, for a fast way back.
+/// Each holds hundreds of MB and YouTube Music moves between its own pages without them.
+#[cfg(target_os = "macos")]
+fn free_old_pages(webview: *mut std::ffi::c_void) {
+    use objc2::{msg_send, rc::Retained, runtime::AnyObject, sel};
+    // SAFETY: Tauri runs this on the main thread with its live WKWebView. Both methods are
+    // private and take no arguments, so they are called only when this macOS has them.
+    unsafe {
+        let Some(webview) = webview.cast::<AnyObject>().as_ref() else { return };
+        let configuration: Retained<AnyObject> = msg_send![webview, configuration];
+        let pool: Retained<AnyObject> = msg_send![&configuration, processPool];
+        if msg_send![webview, respondsToSelector: sel!(_clearBackForwardCache)] {
+            let _: () = msg_send![webview, _clearBackForwardCache];
+        }
+        if msg_send![&pool, respondsToSelector: sel!(_clearWebProcessCache)] {
+            let _: () = msg_send![&pool, _clearWebProcessCache];
+        }
+    }
 }
 
 fn zoom(percent: u16) -> f64 {
